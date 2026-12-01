@@ -40,7 +40,7 @@ jobs:
           shasum -a 256 stackpit-${{ matrix.target }}.tar.gz > stackpit-${{ matrix.target }}.tar.gz.sha256
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: stackpit-${{ matrix.target }}
           path: |
@@ -63,7 +63,7 @@ jobs:
         run: cargo deb -- --locked
 
       - name: Upload deb artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: stackpit-deb
           path: target/debian/*.deb
@@ -87,7 +87,7 @@ jobs:
         run: cargo generate-rpm
 
       - name: Upload rpm artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: stackpit-rpm
           path: target/generate-rpm/*.rpm

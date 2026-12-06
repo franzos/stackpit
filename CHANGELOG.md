@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.4.20] - 2026-12-06
+
+### Changed
+- Ingest authenticates before reading the request body
+- Metric rows capped at 10,000 per envelope
+- Event timestamps more than 60 s ahead become the receive time
+- Tracker issue body is the issue link only
+- Docker builds use `--locked`
+
+### Fixed
+- A project id near `i64::MAX` blocked creating projects
+- RFC 3339 event timestamps were replaced by the receive time
+- One invite link could admit several accounts
+- A high-cardinality tag hid other tag keys on the issue page
+- Repeated event ids in one batch inflated issue counts
+- Event pages decoded every source map the event listed
+- Closed-mode key lookup errors answered 401 instead of 500
+
+### Security
+- lettre, url, cookie and quinn-udp updated for RustSec advisories
+
 ## [0.4.19] - 2026-11-13
 
 ### Changed

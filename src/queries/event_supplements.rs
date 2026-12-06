@@ -14,42 +14,52 @@ use super::types::{
 pub async fn get_event_supplements(pool: &DbPool, event: &EventDetail) -> Result<EventSupplements> {
     let nav_fut = async {
         if let Some(fp) = event.fingerprint.as_deref() {
-            get_adjacent_events(pool, event.project_id, fp, event.timestamp, &event.event_id)
-                .await
-                .unwrap_or_default()
+            or_warn(
+                "adjacent events",
+                &event.event_id,
+                get_adjacent_events(pool, event.project_id, fp, event.timestamp, &event.event_id)
+                    .await,
+            )
         } else {
             EventNav::default()
         }
     };
 
     let attachments_fut = async {
-        list_attachments_for_event(pool, &event.event_id)
-            .await
-            .unwrap_or_default()
+        or_warn(
+            "attachments",
+            &event.event_id,
+            list_attachments_for_event(pool, &event.event_id).await,
+        )
     };
 
     let user_reports_fut = async {
-        list_user_reports_for_event(pool, event.project_id, &event.event_id)
-            .await
-            .unwrap_or_default()
+        or_warn(
+            "user reports",
+            &event.event_id,
+            list_user_reports_for_event(pool, event.project_id, &event.event_id).await,
+        )
     };
 
     let commit_sha_fut = async {
         if let Some(version) = event.release.as_deref() {
-            super::releases::get_release(pool, event.project_id, version)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|r| r.commit_sha)
+            or_warn(
+                "release",
+                &event.event_id,
+                super::releases::get_release(pool, event.project_id, version).await,
+            )
+            .and_then(|r| r.commit_sha)
         } else {
             None
         }
     };
 
     let repos_fut = async {
-        get_project_repos(pool, event.project_id)
-            .await
-            .unwrap_or_default()
+        or_warn(
+            "project repos",
+            &event.event_id,
+            get_project_repos(pool, event.project_id).await,
+        )
     };
 
     let (event_nav, attachments, user_reports, commit_sha, repos) = tokio::join!(
@@ -66,6 +76,17 @@ pub async fn get_event_supplements(pool: &DbPool, event: &EventDetail) -> Result
         user_reports,
         commit_sha,
         repos,
+    })
+}
+
+fn or_warn<T: Default, E: std::fmt::Display>(
+    what: &str,
+    event_id: &str,
+    result: Result<T, E>,
+) -> T {
+    result.unwrap_or_else(|e| {
+        tracing::warn!(event_id, "event {what} query failed: {e}");
+        T::default()
     })
 }
 
@@ -110,7 +131,7 @@ pub async fn list_user_reports_for_event(
 }
 
 /// Find the prev/next events for navigation within an issue.
-/// Combines total count, prev, and next into a single query.
+/// `total` is the issue row's `event_count`, which can trail by one aggregation flush.
 pub async fn get_adjacent_events(
     pool: &DbPool,
     project_id: u64,
@@ -120,7 +141,7 @@ pub async fn get_adjacent_events(
 ) -> Result<EventNav> {
     let row = sqlx::query(sql!(
         "SELECT
-            (SELECT COUNT(*) FROM events WHERE project_id = ?4 AND fingerprint = ?1) AS total,
+            COALESCE((SELECT event_count FROM issues WHERE project_id = ?4 AND fingerprint = ?1), 0) AS total,
             (SELECT event_id FROM events WHERE project_id = ?4 AND fingerprint = ?1
              AND (timestamp > ?2 OR (timestamp = ?2 AND event_id < ?3))
              ORDER BY timestamp ASC, event_id DESC LIMIT 1) AS prev_event_id,
@@ -187,13 +208,13 @@ pub async fn get_attachment_data(
     Ok(row.map(|r| (r.get("data"), r.get("content_type"))))
 }
 
-/// Preload sourcemaps referenced by debug_meta.images (returns debug_id -> SourceMap map).
+/// Preload the sourcemaps the event's exception frames can use (returns debug_id -> SourceMap map).
 pub async fn preload_sourcemaps(
     pool: &DbPool,
     payload: &serde_json::Value,
     project_id: u64,
 ) -> std::collections::HashMap<String, ::sourcemap::SourceMap> {
-    let debug_ids = collect_debug_ids(payload);
+    let debug_ids = crate::ingest::event_data::needed_debug_ids(payload);
     if debug_ids.is_empty() {
         return std::collections::HashMap::new();
     }
@@ -205,46 +226,6 @@ pub async fn preload_sourcemaps(
             std::collections::HashMap::new()
         }
     }
-}
-
-/// Distinct, plausibly-shaped sourcemap debug ids from an event payload,
-/// capped at [`MAX_EVENT_DEBUG_IDS`].
-fn collect_debug_ids(payload: &serde_json::Value) -> Vec<String> {
-    use crate::ingest::sourcemap::{is_plausible_debug_id, MAX_EVENT_DEBUG_IDS};
-
-    let images = payload
-        .get("debug_meta")
-        .and_then(|dm| dm.get("images"))
-        .and_then(|i| i.as_array());
-
-    let images = match images {
-        Some(arr) => arr,
-        None => return Vec::new(),
-    };
-
-    let mut seen = std::collections::HashSet::new();
-    let mut ids = Vec::new();
-
-    for img in images {
-        if img.get("type").and_then(|t| t.as_str()) != Some("sourcemap") {
-            continue;
-        }
-        let debug_id = match img.get("debug_id").and_then(|v| v.as_str()) {
-            Some(id) => id.to_lowercase(),
-            None => continue,
-        };
-        if !is_plausible_debug_id(&debug_id) || !seen.insert(debug_id.clone()) {
-            continue;
-        }
-
-        ids.push(debug_id);
-        if ids.len() == MAX_EVENT_DEBUG_IDS {
-            tracing::debug!("debug_meta.images exceeds {MAX_EVENT_DEBUG_IDS} ids, truncating");
-            break;
-        }
-    }
-
-    ids
 }
 
 pub fn get_event_detail_data(
@@ -440,6 +421,98 @@ mod tests {
         assert_eq!(comments, vec![Some("mine")]);
     }
 
+    async fn seed_issue_events(pool: &DbPool, events: &[(&str, i64)]) {
+        for (event_id, timestamp) in events {
+            crate::queries::test_helpers::insert_test_event(
+                pool,
+                event_id,
+                1,
+                *timestamp,
+                Some("fp-nav"),
+                None,
+                None,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn adjacent_total_reads_the_issue_event_count() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        seed_issue_events(&pool, &[("ev-a", 100), ("ev-b", 200), ("ev-c", 300)]).await;
+        crate::queries::test_helpers::insert_test_issue(
+            &pool,
+            "fp-nav",
+            1,
+            None,
+            None,
+            100,
+            300,
+            7,
+            "unresolved",
+        )
+        .await;
+
+        let nav = get_adjacent_events(&pool, 1, "fp-nav", 200, "ev-b")
+            .await
+            .unwrap();
+        assert_eq!(nav.total, 7);
+    }
+
+    #[tokio::test]
+    async fn adjacent_total_is_zero_without_an_issue_row() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        seed_issue_events(&pool, &[("ev-a", 100), ("ev-b", 200)]).await;
+
+        let nav = get_adjacent_events(&pool, 1, "fp-nav", 200, "ev-b")
+            .await
+            .unwrap();
+        assert_eq!(nav.total, 0);
+        assert_eq!(nav.next_event_id.as_deref(), Some("ev-a"));
+    }
+
+    #[tokio::test]
+    async fn adjacent_events_walk_newest_to_oldest() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let events = [("ev-d", 300), ("ev-b", 200), ("ev-c", 200), ("ev-a", 100)];
+        seed_issue_events(&pool, &events).await;
+        let ts = |id: &str| events.iter().find(|(e, _)| *e == id).unwrap().1;
+
+        let mut forward = vec!["ev-d".to_string()];
+        while let Some(next) = get_adjacent_events(
+            &pool,
+            1,
+            "fp-nav",
+            ts(forward.last().unwrap()),
+            forward.last().unwrap(),
+        )
+        .await
+        .unwrap()
+        .next_event_id
+        {
+            assert!(forward.len() < events.len(), "walk repeats: {forward:?}");
+            forward.push(next);
+        }
+        assert_eq!(forward, ["ev-d", "ev-b", "ev-c", "ev-a"]);
+
+        let mut back = vec!["ev-a".to_string()];
+        while let Some(prev) = get_adjacent_events(
+            &pool,
+            1,
+            "fp-nav",
+            ts(back.last().unwrap()),
+            back.last().unwrap(),
+        )
+        .await
+        .unwrap()
+        .prev_event_id
+        {
+            assert!(back.len() < events.len(), "walk repeats: {back:?}");
+            back.push(prev);
+        }
+        assert_eq!(back, ["ev-a", "ev-c", "ev-b", "ev-d"]);
+    }
+
     #[test]
     fn extracts_classic_user_report_fields() {
         let p = json!({"event_id":"abc","name":"Maria","email":"m@x.com","comments":"broken"});
@@ -467,42 +540,34 @@ mod tests {
         assert!(!extract_user_feedback(&json!({"foo": "bar"})).has_any());
     }
 
-    fn payload_with_images(count: usize) -> serde_json::Value {
-        let images: Vec<_> = (0..count)
-            .map(|i| json!({"type": "sourcemap", "debug_id": format!("{i:032x}")}))
+    #[tokio::test]
+    async fn preload_loads_only_maps_a_frame_can_use() {
+        use crate::ingest::sourcemap::{store_sourcemap, SourcemapEntry};
+
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let ids = ["aaaaaaaa0001", "bbbbbbbb0002", "cccccccc0003"];
+        for id in ids {
+            let entry = SourcemapEntry {
+                debug_id: id.into(),
+                source_url: None,
+                data: br#"{"version":3,"sources":["a.ts"],"names":[],"mappings":"AAAA"}"#.to_vec(),
+            };
+            store_sourcemap(&pool, &entry, 1).await.unwrap();
+        }
+        let images: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| json!({"type": "sourcemap", "code_file": format!("https://x/{i}.js"), "debug_id": id}))
             .collect();
-        json!({"debug_meta": {"images": images}})
-    }
+        let payload = json!({
+            "exception": {"values": [{"stacktrace": {"frames": [
+                {"filename": "https://x/1.js", "lineno": 1, "colno": 1},
+            ]}}]},
+            "debug_meta": {"images": images},
+        });
 
-    #[test]
-    fn debug_ids_are_capped() {
-        let ids = collect_debug_ids(&payload_with_images(30_000));
-        assert_eq!(
-            ids.len(),
-            crate::ingest::sourcemap::MAX_EVENT_DEBUG_IDS,
-            "fan-out must stop at the cap"
-        );
-    }
-
-    #[test]
-    fn debug_ids_dedupe_and_skip_junk() {
-        let p = json!({"debug_meta": {"images": [
-            {"type": "sourcemap", "debug_id": "AAAAAAAA1111"},
-            {"type": "sourcemap", "debug_id": "aaaaaaaa1111"},
-            {"type": "sourcemap", "debug_id": "x"},
-            {"type": "macho", "debug_id": "bbbbbbbb2222"},
-            {"type": "sourcemap"},
-            {"type": "sourcemap", "debug_id": "cccccccc3333"},
-        ]}});
-        assert_eq!(
-            collect_debug_ids(&p),
-            vec!["aaaaaaaa1111".to_string(), "cccccccc3333".to_string()]
-        );
-    }
-
-    #[test]
-    fn no_debug_meta_yields_no_ids() {
-        assert!(collect_debug_ids(&json!({"foo": "bar"})).is_empty());
+        let maps = preload_sourcemaps(&pool, &payload, 1).await;
+        assert_eq!(maps.keys().collect::<Vec<_>>(), vec!["bbbbbbbb0002"]);
     }
 
     #[test]

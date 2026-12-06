@@ -94,7 +94,11 @@ fn not_a_tracker(kind: IntegrationKind) -> TrackerError {
 }
 
 fn capped_title(title: &str) -> String {
-    title.chars().take(MAX_TITLE).collect()
+    title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_TITLE)
+        .collect()
 }
 
 pub async fn create_issue(
@@ -370,6 +374,14 @@ mod tests {
         assert_eq!(capped_title(short), short);
     }
 
+    #[test]
+    fn capped_title_replaces_newlines_and_control_chars() {
+        assert_eq!(
+            capped_title("Boom\r\n@someone\tgot\u{1b}[31m\u{7f}x"),
+            "Boom  @someone got [31m x"
+        );
+    }
+
     /// Accepts one connection, reads the full request (headers + Content-Length
     /// body) so callers can assert on exactly what was sent, writes back the
     /// canned response, then returns the raw captured request bytes.
@@ -541,7 +553,7 @@ mod tests {
             &target,
             "tok",
             &NewExternalIssue {
-                title: "Boom",
+                title: "Boom\nmore",
                 body: "see stackpit",
             },
         )
@@ -562,7 +574,7 @@ mod tests {
         assert_eq!(request.header("user-agent"), Some("stackpit"));
         let sent: serde_json::Value =
             serde_json::from_str(&request.body).expect("request body should be JSON");
-        assert_eq!(sent["title"], "Boom");
+        assert_eq!(sent["title"], "Boom more");
         assert_eq!(sent["body"], "see stackpit");
     }
 

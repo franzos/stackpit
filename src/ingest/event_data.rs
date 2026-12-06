@@ -78,12 +78,7 @@ pub fn extract_exceptions(
             if let Some(frame_arr) = stacktrace.as_array() {
                 // Sentry sends frames bottom-to-top; reverse for display.
                 for frame in frame_arr.iter().rev() {
-                    let filename = frame
-                        .get("filename")
-                        .or_else(|| frame.get("abs_path"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("<unknown>")
-                        .to_string();
+                    let filename = frame_filename(frame).to_string();
                     let function = frame
                         .get("function")
                         .and_then(|v| v.as_str())
@@ -625,6 +620,74 @@ pub fn extract_summary_tags(tags: &[Tag], _contexts: &[ContextGroup]) -> Vec<Sum
 
 // Sourcemap resolution helpers
 
+/// Filename of a raw frame as rendered and as matched against `debug_meta`.
+fn frame_filename(frame: &serde_json::Value) -> &str {
+    frame
+        .get("filename")
+        .or_else(|| frame.get("abs_path"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("<unknown>")
+}
+
+/// Whether a `debug_meta` image applies to a frame. Empty strings match nothing.
+fn image_matches(code_file: &str, filename: &str) -> bool {
+    !code_file.is_empty()
+        && !filename.is_empty()
+        && (filename == code_file || code_file.ends_with(filename) || filename.ends_with(code_file))
+}
+
+/// Debug ids the resolver can ask for while rendering `payload`'s exceptions,
+/// in the order it asks (top of each stack first), deduped and capped at
+/// [`MAX_EVENT_DEBUG_IDS`](crate::ingest::sourcemap::MAX_EVENT_DEBUG_IDS).
+pub(crate) fn needed_debug_ids(payload: &serde_json::Value) -> Vec<String> {
+    use crate::ingest::sourcemap::{is_plausible_debug_id, MAX_EVENT_DEBUG_IDS};
+
+    let images = build_debug_id_map(payload);
+    let Some(values) = payload
+        .get("exception")
+        .and_then(|e| e.get("values"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    if images.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::new();
+    let frames = values
+        .iter()
+        .filter_map(|exc| exc.get("stacktrace")?.get("frames")?.as_array())
+        .flat_map(|frames| frames.iter().rev());
+
+    for frame in frames {
+        let resolvable = !frame.get("context_line").is_some_and(|v| v.is_string())
+            && frame.get("lineno").and_then(|v| v.as_u64()).is_some();
+        if !resolvable {
+            continue;
+        }
+        let filename = frame_filename(frame);
+        let matched = images
+            .iter()
+            .filter(|(code_file, _)| image_matches(code_file, filename));
+        let fallback = (images.len() == 1).then(|| &images[0]);
+        for (_, debug_id) in matched.chain(fallback) {
+            if !is_plausible_debug_id(debug_id) || !seen.insert(debug_id.as_str()) {
+                continue;
+            }
+            ids.push(debug_id.clone());
+            if ids.len() == MAX_EVENT_DEBUG_IDS {
+                tracing::debug!(
+                    "event needs more than {MAX_EVENT_DEBUG_IDS} sourcemaps, truncating"
+                );
+                return ids;
+            }
+        }
+    }
+    ids
+}
+
 /// Build a debug_id lookup from the event's `debug_meta.images` array.
 /// Maps code_file (abs URL) → debug_id.
 fn build_debug_id_map(payload: &serde_json::Value) -> Vec<(String, String)> {
@@ -670,9 +733,8 @@ fn try_resolve_with_debug_meta(
         return None;
     }
 
-    // Match the frame's filename against code_file from debug_meta.
     for (code_file, debug_id) in &debug_map {
-        if filename == code_file || code_file.ends_with(filename) || filename.ends_with(code_file) {
+        if image_matches(code_file, filename) {
             if let Some(resolved) = resolver(debug_id, line, col) {
                 return Some(resolved);
             }
@@ -981,5 +1043,293 @@ mod tests {
             .collect();
         assert_eq!(by_label["MEMORY"], "2048 B");
         assert_eq!(by_label["WAIT"], "1.5 s");
+    }
+
+    const A: &str = "aaaaaaaa0001";
+    const B: &str = "bbbbbbbb0002";
+
+    fn img(code_file: &str, debug_id: &str) -> serde_json::Value {
+        json!({"type": "sourcemap", "code_file": code_file, "debug_id": debug_id})
+    }
+
+    fn frame(filename: &str) -> serde_json::Value {
+        json!({"filename": filename, "lineno": 1, "colno": 2})
+    }
+
+    fn event_with(frames: serde_json::Value, images: serde_json::Value) -> serde_json::Value {
+        json!({
+            "exception": {"values": [{"type": "E", "stacktrace": {"frames": frames}}]},
+            "debug_meta": {"images": images},
+        })
+    }
+
+    /// Ids the resolver was asked for, and the rendered frame filenames.
+    fn resolver_calls(
+        payload: &serde_json::Value,
+        resolves: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorded = calls.clone();
+        let resolves: Vec<String> = resolves.iter().map(|s| s.to_string()).collect();
+        let resolver = move |id: &str, line: u32, _col: u32| {
+            recorded.borrow_mut().push(id.to_string());
+            resolves.iter().any(|r| r == id).then(|| ResolvedFrame {
+                filename: format!("src/{id}.ts"),
+                function: None,
+                lineno: line,
+                colno: 1,
+                context_line: Some("x".into()),
+                pre_context: Vec::new(),
+                post_context: Vec::new(),
+            })
+        };
+        let files = extract_exceptions(payload, None, &[], Some(&resolver))
+            .into_iter()
+            .flat_map(|e| e.frames.into_iter().map(|f| f.filename))
+            .collect();
+        let calls = calls.borrow().clone();
+        (calls, files)
+    }
+
+    #[test]
+    fn debug_meta_matching_pins_current_behaviour() {
+        let both = [A, B];
+
+        let exact = event_with(
+            json!([frame("https://x/a.js")]),
+            json!([img("https://x/a.js", A), img("https://x/b.js", B)]),
+        );
+        assert_eq!(
+            resolver_calls(&exact, &both),
+            (vec![A.into()], vec![format!("src/{A}.ts")])
+        );
+
+        let code_file_longer = event_with(
+            json!([frame("a.js")]),
+            json!([img("https://x/static/a.js", A), img("https://x/b.js", B)]),
+        );
+        assert_eq!(
+            resolver_calls(&code_file_longer, &both).0,
+            vec![A.to_string()]
+        );
+
+        let filename_longer = event_with(
+            json!([frame("https://x/static/a.js")]),
+            json!([img("static/a.js", A), img("b.js", B)]),
+        );
+        assert_eq!(
+            resolver_calls(&filename_longer, &both).0,
+            vec![A.to_string()]
+        );
+
+        let single_fallback = event_with(
+            json!([frame("other.js")]),
+            json!([img("https://x/a.js", A)]),
+        );
+        assert_eq!(
+            resolver_calls(&single_fallback, &both),
+            (vec![A.into()], vec![format!("src/{A}.ts")])
+        );
+
+        // A matching single image that resolves nothing is asked again by the fallback.
+        let single_miss = event_with(json!([frame("a.js")]), json!([img("https://x/a.js", A)]));
+        assert_eq!(
+            resolver_calls(&single_miss, &[]),
+            (vec![A.into(), A.into()], vec!["a.js".into()])
+        );
+
+        let no_match = event_with(
+            json!([frame("other.js")]),
+            json!([img("https://x/a.js", A), img("https://x/b.js", B)]),
+        );
+        assert_eq!(
+            resolver_calls(&no_match, &both),
+            (vec![], vec!["other.js".into()])
+        );
+
+        let falls_through = event_with(
+            json!([frame("a.js")]),
+            json!([img("x/a.js", A), img("y/a.js", B)]),
+        );
+        assert_eq!(
+            resolver_calls(&falls_through, &[B]),
+            (vec![A.into(), B.into()], vec![format!("src/{B}.ts")])
+        );
+
+        let no_lineno = event_with(
+            json!([{"filename": "https://x/a.js", "colno": 2}]),
+            json!([img("https://x/a.js", A)]),
+        );
+        assert_eq!(resolver_calls(&no_lineno, &both).0, Vec::<String>::new());
+
+        let top_first = event_with(
+            json!([frame("a.js"), frame("b.js")]),
+            json!([img("x/a.js", A), img("x/b.js", B)]),
+        );
+        assert_eq!(
+            resolver_calls(&top_first, &both).0,
+            vec![B.to_string(), A.to_string()]
+        );
+
+        let context = event_with(
+            json!([
+                {"filename": "a.js", "lineno": 1, "context_line": "src"},
+                {"filename": "a.js", "lineno": 1, "context_line": null},
+            ]),
+            json!([img("x/a.js", A)]),
+        );
+        assert_eq!(resolver_calls(&context, &both).0, vec![A.to_string()]);
+
+        // Images without code_file are not candidates and don't count for the fallback.
+        let no_code_file = event_with(
+            json!([frame("other.js")]),
+            json!([img("x/a.js", A), {"type": "sourcemap", "debug_id": B}]),
+        );
+        assert_eq!(resolver_calls(&no_code_file, &both).0, vec![A.to_string()]);
+    }
+
+    #[test]
+    fn empty_filename_matches_no_image() {
+        let both = [A, B];
+
+        let empty_filename = event_with(
+            json!([frame("")]),
+            json!([img("https://x/a.js", A), img("https://x/b.js", B)]),
+        );
+        assert_eq!(
+            resolver_calls(&empty_filename, &both).0,
+            Vec::<String>::new()
+        );
+
+        let empty_code_file = event_with(
+            json!([frame("a.js")]),
+            json!([img("", A), img("https://x/b.js", B)]),
+        );
+        assert_eq!(
+            resolver_calls(&empty_code_file, &both).0,
+            Vec::<String>::new()
+        );
+    }
+
+    fn dedup(ids: Vec<String>) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        ids.into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn needed_ids_cover_every_resolver_call() {
+        const C: &str = "cccccccc0003";
+        const D: &str = "dddddddd0004";
+        let multi = json!({
+            "exception": {"values": [
+                {"stacktrace": {"frames": [
+                    frame("https://x/static/a.js"),
+                    {"filename": "b.js", "lineno": 3, "context_line": null},
+                    {"filename": "c.js", "lineno": 3, "context_line": "kept"},
+                    {"filename": "c.js", "colno": 3},
+                ]}},
+                {"stacktrace": {"frames": [
+                    {"abs_path": "https://x/c.js", "lineno": 9},
+                    {"filename": null, "abs_path": "https://x/d.js", "lineno": 9},
+                    frame("dup/a.js"),
+                ]}},
+                {"type": "NoStack"},
+            ]},
+            "debug_meta": {"images": [
+                img("static/a.js", A),
+                img("https://x/b.js", &B.to_uppercase()),
+                img("https://x/c.js", C),
+                img("https://x/dup/a.js", D),
+                {"type": "sourcemap", "debug_id": "eeeeeeee0005"},
+                {"type": "macho", "code_file": "https://x/c.js", "debug_id": "ffffffff0006"},
+            ]},
+        });
+        let single = event_with(
+            json!([frame("unrelated.js"), {"filename": "x.js", "lineno": 1, "context_line": null}]),
+            json!([img("https://x/a.js", A), {"type": "sourcemap", "debug_id": B}]),
+        );
+        let odd = event_with(
+            json!([
+                {"filename": "a.js", "lineno": 1.5},
+                {"filename": "b.js", "lineno": "3"},
+                {"filename": "c.js", "lineno": -1},
+                {"filename": "dup/a.js", "lineno": 2, "context_line": 5},
+            ]),
+            json!([
+                img("x/a.js", A),
+                img("x/b.js", B),
+                img("x/c.js", C),
+                img("x/dup/a.js", D)
+            ]),
+        );
+
+        for payload in [&multi, &single, &odd] {
+            let needed = needed_debug_ids(payload);
+            for resolves in [&[][..], &[A, B, C, D][..]] {
+                let (calls, _) = resolver_calls(payload, resolves);
+                for id in &calls {
+                    assert!(
+                        needed.contains(id),
+                        "{id} asked for but not needed: {needed:?}"
+                    );
+                }
+            }
+            assert_eq!(needed, dedup(resolver_calls(payload, &[]).0));
+        }
+        assert_eq!(needed_debug_ids(&multi), vec![B, A, D, C]);
+    }
+
+    #[test]
+    fn needed_ids_skip_frames_with_context_line_and_unmatched_images() {
+        const C: &str = "cccccccc0003";
+        let payload = event_with(
+            json!([
+                {"filename": "a.js", "lineno": 1, "context_line": "src"},
+                frame("b.js"),
+                {"filename": "c.js", "colno": 1},
+            ]),
+            json!([img("x/a.js", A), img("x/b.js", B), img("x/c.js", C)]),
+        );
+        assert_eq!(needed_debug_ids(&payload), vec![B.to_string()]);
+    }
+
+    #[test]
+    fn debug_ids_are_capped() {
+        let images: Vec<_> = (0..30_000)
+            .map(|i| img(&format!("https://x/{i}.js"), &format!("{i:032x}")))
+            .collect();
+        let payload = event_with(json!([frame(".js")]), json!(images));
+        assert_eq!(
+            needed_debug_ids(&payload).len(),
+            crate::ingest::sourcemap::MAX_EVENT_DEBUG_IDS,
+            "fan-out must stop at the cap"
+        );
+    }
+
+    #[test]
+    fn debug_ids_dedupe_and_skip_junk() {
+        let payload = event_with(
+            json!([frame("a.js")]),
+            json!([
+                img("x/a.js", "AAAAAAAA1111"),
+                img("y/a.js", "aaaaaaaa1111"),
+                img("x/a.js", "x"),
+                {"type": "macho", "code_file": "x/a.js", "debug_id": "bbbbbbbb2222"},
+                {"type": "sourcemap", "code_file": "x/a.js"},
+                img("x/a.js", "cccccccc3333"),
+            ]),
+        );
+        assert_eq!(
+            needed_debug_ids(&payload),
+            vec!["aaaaaaaa1111".to_string(), "cccccccc3333".to_string()]
+        );
+    }
+
+    #[test]
+    fn no_debug_meta_yields_no_ids() {
+        assert!(needed_debug_ids(&json!({"foo": "bar"})).is_empty());
+        assert!(needed_debug_ids(&event_with(json!([frame("a.js")]), json!(null))).is_empty());
     }
 }

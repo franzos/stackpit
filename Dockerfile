@@ -16,11 +16,11 @@ COPY stackpit-auth/Cargo.toml stackpit-auth/
 RUN mkdir src stackpit-auth/src \
     && echo "fn main() {}" > src/main.rs \
     && touch src/lib.rs stackpit-auth/src/lib.rs \
-    && cargo build --release --no-default-features --features "$DB_FEATURE" \
+    && cargo build --release --locked --no-default-features --features "$DB_FEATURE" \
     && rm -rf src stackpit-auth/src
 COPY . .
 RUN touch src/main.rs stackpit-auth/src/lib.rs \
-    && cargo build --release --no-default-features --features "$DB_FEATURE"
+    && cargo build --release --locked --no-default-features --features "$DB_FEATURE"
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \

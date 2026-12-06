@@ -145,4 +145,91 @@ mod tests {
             .status();
         assert_eq!(status, StatusCode::OK);
     }
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    const VALID_KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    fn streamed_request(
+        uri: &str,
+        chunks: usize,
+        chunk_len: usize,
+    ) -> (Request<Body>, Arc<AtomicBool>) {
+        use futures::StreamExt;
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let flag = polled.clone();
+        let stream = futures::stream::iter(0..chunks).map(move |_| {
+            flag.store(true, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'x'; chunk_len]))
+        });
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(addr));
+        (req, polled)
+    }
+
+    // A streamed body over the compressed limit surfaces as 400, so that limit sits above max_body_size here.
+    fn ingest_app(state: AppState) -> Router {
+        routes(1024, 64 * 1024).with_state(state)
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_requests_never_poll_the_body() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (state, _chans) = AppState::for_test(pool);
+        let app = ingest_app(state);
+
+        for path in ["/api/1/envelope", "/api/1/store", "/api/1/security"] {
+            let (req, polled) = streamed_request(path, 1, 16);
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            assert!(!polled.load(Ordering::SeqCst), "{path} polled the body");
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limited_requests_with_a_valid_key_read_the_body() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (mut state, _chans) = AppState::for_test(pool);
+        state.filter_engine = Arc::new(crate::filter::FilterEngine::new(
+            Default::default(),
+            1,
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(state
+            .filter_engine
+            .pre_filter_check(VALID_KEY, 1, None, None)
+            .is_ok());
+        let app = ingest_app(state);
+
+        for path in ["/api/1/envelope", "/api/1/store", "/api/1/security"] {
+            let (req, polled) = streamed_request(&format!("{path}?sentry_key={VALID_KEY}"), 1, 16);
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+            assert!(resp.headers().contains_key("retry-after"), "{path}");
+            assert!(polled.load(Ordering::SeqCst), "{path} left the body unread");
+        }
+    }
+
+    #[tokio::test]
+    async fn oversize_streamed_body_with_a_valid_key_is_rejected_with_413() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (state, _chans) = AppState::for_test(pool);
+        let app = ingest_app(state);
+
+        for path in ["/api/1/envelope", "/api/1/store", "/api/1/security"] {
+            let (req, _polled) =
+                streamed_request(&format!("{path}?sentry_key={VALID_KEY}"), 4, 1024);
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+    }
 }

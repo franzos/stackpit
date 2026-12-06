@@ -18,6 +18,9 @@ pub type NavCountsCache = Arc<DashMap<u64, (ProjectNavCounts, Instant)>>;
 /// Nav badges are a display convenience, so 30s trades slight staleness for far fewer full-table aggregations on busy projects.
 const NAV_COUNTS_TTL: Duration = Duration::from_secs(30);
 
+/// Ids above this are never auto-provisioned and are ignored when picking the next id.
+pub const MAX_AUTO_PROVISION_ID: u64 = (i64::MAX / 2) as u64;
+
 /// Which orgs a project listing covers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum OrgScope {
@@ -677,15 +680,19 @@ pub async fn create_project(
 
     let row = sqlx::query(sql!(
         "SELECT MAX(id) FROM (
-            SELECT MAX(project_id) AS id FROM projects
+            SELECT MAX(project_id) AS id FROM projects WHERE project_id <= ?1
             UNION ALL
-            SELECT MAX(project_id) AS id FROM events
+            SELECT MAX(project_id) AS id FROM events WHERE project_id <= ?1
          ) AS t"
     ))
+    .bind(MAX_AUTO_PROVISION_ID.cast_signed())
     .fetch_one(&mut *tx)
     .await?;
     let max: Option<i64> = row.get(0);
-    let project_id = max.unwrap_or(0) as u64 + 1;
+    let project_id = max
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("project id space exhausted"))?;
 
     let public_key = crate::util::crypto::random_hex::<16>();
     let name_val: Option<&str> = if name.is_empty() { None } else { Some(name) };
@@ -693,7 +700,7 @@ pub async fn create_project(
         "INSERT INTO projects (project_id, name, status, source, org_id, platform)
          VALUES (?1, ?2, 'active', 'manual', ?3, ?4)"
     ))
-    .bind(project_id as i64)
+    .bind(project_id)
     .bind(name_val)
     .bind(org_id)
     .bind(platform)
@@ -703,13 +710,13 @@ pub async fn create_project(
         "INSERT INTO project_keys (public_key, project_id, status, label) VALUES (?1, ?2, 'active', ?3)"
     ))
     .bind(&public_key)
-    .bind(project_id as i64)
+    .bind(project_id)
     .bind(None::<&str>)
     .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
-    Ok((project_id, public_key))
+    Ok((u64::try_from(project_id)?, public_key))
 }
 
 /// Archive a project. Returns 0 if it doesn't exist.
@@ -2213,6 +2220,24 @@ mod tests {
             .unwrap();
         let stored_org: i64 = row.get(0);
         assert_eq!(stored_org, 5);
+    }
+
+    #[tokio::test]
+    async fn create_project_ignores_ids_above_the_cap() {
+        let pool = open_test_db().await;
+        for id in [5, i64::MAX] {
+            sqlx::query(sql!(
+                "INSERT INTO projects (project_id, status, source, org_id) VALUES (?1, 'active', 'manual', 1)"
+            ))
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let (first, _key) = create_project(&pool, 1, "a", None).await.unwrap();
+        assert_eq!(first, 6);
+        let (second, _key) = create_project(&pool, 1, "b", None).await.unwrap();
+        assert_eq!(second, 7);
     }
 
     #[cfg(feature = "sqlite")]

@@ -332,16 +332,12 @@ pub async fn link_issue(
     let client = build_pinned_client(&resolved).map_err(LinkError::Internal)?;
 
     let title = issue.title.unwrap_or_else(|| req.fingerprint.to_string());
-    let body = format!("{title}\n\n{}", req.issue_url);
     let created = create_issue(
         &client,
         integration.kind,
         &target,
         &token,
-        &NewExternalIssue {
-            title: &title,
-            body: &body,
-        },
+        &new_issue(&title, req.issue_url),
     )
     .await
     .map_err(|e| match e {
@@ -389,11 +385,26 @@ pub async fn link_issue(
     })
 }
 
+fn new_issue<'a>(title: &'a str, issue_url: &'a str) -> NewExternalIssue<'a> {
+    NewExternalIssue {
+        title,
+        body: issue_url,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::queries::integrations::create_integration;
     use crate::queries::test_helpers::insert_test_issue;
+
+    #[test]
+    fn issue_body_is_the_url_only() {
+        let url = "https://stackpit.test/web/projects/1/issues/fp/";
+        let issue = new_issue("Boom\n@someone injected", url);
+        assert_eq!(issue.title, "Boom\n@someone injected");
+        assert_eq!(issue.body, url);
+    }
 
     async fn integration(
         pool: &DbPool,

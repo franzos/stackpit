@@ -11,6 +11,9 @@ const MAX_BUNDLE_ENTRIES: usize = 10_000;
 const MAX_BUNDLE_ENTRY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per entry
 pub const MAX_BUNDLE_TOTAL_BYTES: usize = 512 * 1024 * 1024; // 512 MiB total, zip-bomb guard
 
+/// Decoded sourcemap bytes loaded to render one event. Parsed maps are larger.
+const MAX_RENDER_DECODED_BYTES: usize = 128 * 1024 * 1024;
+
 /// Distinct debug ids resolved for a single event. `debug_meta.images` is
 /// attacker-controlled; a real bundled app stays well under this.
 pub const MAX_EVENT_DEBUG_IDS: usize = 512;
@@ -467,55 +470,83 @@ pub async fn load_sourcemap(
     Ok(Some(sm))
 }
 
-/// Load and parse several sourcemaps in one query (scoped to `project_id`).
-/// Missing or unparseable ids are simply absent from the returned map.
+/// Load and parse sourcemaps for one render (scoped to `project_id`), within
+/// [`MAX_RENDER_DECODED_BYTES`]. Missing, unparseable or over-budget ids are
+/// absent from the returned map.
 pub async fn load_sourcemaps(
     pool: &DbPool,
     debug_ids: &[String],
     project_id: u64,
 ) -> Result<std::collections::HashMap<String, sourcemap::SourceMap>> {
-    if debug_ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
+    load_sourcemaps_within(pool, debug_ids, project_id, MAX_RENDER_DECODED_BYTES).await
+}
 
-    let mut qb = sqlx::QueryBuilder::<crate::db::Db>::new(
-        "SELECT debug_id, data FROM sourcemaps WHERE project_id = ",
-    );
-    qb.push_bind(project_id as i64);
-    qb.push(" AND debug_id IN (");
-    {
-        let mut sep = qb.separated(", ");
-        for id in debug_ids {
-            sep.push_bind(id.as_str());
+/// `debug_ids` are in priority order; earlier ids get the budget first.
+async fn load_sourcemaps_within(
+    pool: &DbPool,
+    debug_ids: &[String],
+    project_id: u64,
+    budget: usize,
+) -> Result<std::collections::HashMap<String, sourcemap::SourceMap>> {
+    let mut maps = std::collections::HashMap::new();
+    let mut remaining = budget;
+
+    // One query per map: a batched read would pull compressed blobs ahead of the budget check.
+    for debug_id in debug_ids {
+        if remaining == 0 {
+            break;
+        }
+        let row = sqlx::query(sql!(
+            "SELECT data FROM sourcemaps WHERE debug_id = ?1 AND project_id = ?2"
+        ))
+        .bind(debug_id)
+        .bind(project_id as i64)
+        .fetch_optional(pool)
+        .await?;
+        let Some(row) = row else { continue };
+
+        let compressed: Vec<u8> = row.get("data");
+        let limit = remaining.min(MAX_BUNDLE_ENTRY_BYTES);
+        let decoded = tokio::task::spawn_blocking(move || {
+            decode_capped(&compressed, limit)
+                .map(|raw| (raw.len(), sourcemap::SourceMap::from_slice(&raw)))
+        })
+        .await
+        .context("sourcemap decode task join failed")?;
+
+        match decoded {
+            Ok((len, Ok(sm))) => {
+                remaining -= len;
+                maps.insert(debug_id.clone(), sm);
+            }
+            Ok((len, Err(e))) => {
+                remaining -= len;
+                tracing::warn!("skipping sourcemap {debug_id}: parse sourcemap: {e}");
+            }
+            Err(e) => tracing::warn!("skipping sourcemap {debug_id}: {e:#}"),
         }
     }
-    qb.push(")");
-
-    let rows = qb.build().fetch_all(pool).await?;
-    let compressed: Vec<(String, Vec<u8>)> = rows
-        .iter()
-        .map(|r| (r.get("debug_id"), r.get("data")))
-        .collect();
-
-    tokio::task::spawn_blocking(move || {
-        compressed
-            .into_iter()
-            .filter_map(|(debug_id, data)| match decode_sourcemap(&data) {
-                Ok(sm) => Some((debug_id, sm)),
-                Err(e) => {
-                    tracing::warn!("failed to parse sourcemap {debug_id}: {e}");
-                    None
-                }
-            })
-            .collect()
-    })
-    .await
-    .context("sourcemap decode task join failed")
+    Ok(maps)
 }
 
 pub fn decode_sourcemap(compressed: &[u8]) -> Result<sourcemap::SourceMap> {
-    let raw = zstd::decode_all(compressed).context("zstd decompress sourcemap")?;
+    let raw = decode_capped(compressed, MAX_BUNDLE_ENTRY_BYTES)?;
     sourcemap::SourceMap::from_slice(&raw).context("parse sourcemap")
+}
+
+/// zstd-decode `compressed`, failing once the output exceeds `limit` bytes.
+fn decode_capped(compressed: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let decoder =
+        zstd::stream::read::Decoder::new(compressed).context("zstd decompress sourcemap")?;
+    let mut buf = Vec::new();
+    decoder
+        .take(limit as u64 + 1)
+        .read_to_end(&mut buf)
+        .context("zstd decompress sourcemap")?;
+    if buf.len() > limit {
+        anyhow::bail!("decoded sourcemap exceeds size limit (> {limit} bytes)");
+    }
+    Ok(buf)
 }
 
 /// Delete sourcemaps older than `max_age_secs`. Tied to the same retention
@@ -640,6 +671,83 @@ mod tests {
     async fn batch_load_empty_ids_skips_query() {
         let pool = open_test_pool().await;
         assert!(load_sourcemaps(&pool, &[], 1).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn decode_capped_rejects_output_past_the_limit() {
+        let raw = vec![b'x'; 4096];
+        let compressed = zstd::encode_all(raw.as_slice(), 3).unwrap();
+        assert_eq!(decode_capped(&compressed, 4096).unwrap(), raw);
+        assert!(decode_capped(&compressed, 4095).is_err());
+    }
+
+    /// Stores a map for `source` and returns its decoded size.
+    async fn store_map(pool: &DbPool, debug_id: &str, source: &str, padding: usize) -> usize {
+        let data = format!(
+            r#"{{"version":3,"sources":["{source}"],"names":[],"mappings":"AAAA","sourcesContent":["{}"]}}"#,
+            "x".repeat(padding)
+        )
+        .into_bytes();
+        let len = data.len();
+        let entry = SourcemapEntry {
+            debug_id: debug_id.into(),
+            source_url: None,
+            data,
+        };
+        store_sourcemap(pool, &entry, 1).await.unwrap();
+        len
+    }
+
+    #[tokio::test]
+    async fn render_budget_skips_maps_past_the_budget() {
+        let pool = open_test_pool().await;
+        let big = store_map(&pool, "aaaaaaaa1111", "big.ts", 4096).await;
+        let small = store_map(&pool, "bbbbbbbb2222", "small.ts", 16).await;
+        let broken = SourcemapEntry {
+            debug_id: "cccccccc3333".into(),
+            source_url: None,
+            data: b"not a sourcemap".to_vec(),
+        };
+        store_sourcemap(&pool, &broken, 1).await.unwrap();
+        assert!(small < big);
+
+        let ids: Vec<String> = [
+            "aaaaaaaa1111",
+            "missing00000",
+            "cccccccc3333",
+            "bbbbbbbb2222",
+        ]
+        .map(String::from)
+        .into();
+        let budget = small + b"not a sourcemap".len();
+        let maps = load_sourcemaps_within(&pool, &ids, 1, budget)
+            .await
+            .unwrap();
+        assert_eq!(maps.keys().collect::<Vec<_>>(), vec!["bbbbbbbb2222"]);
+        assert_eq!(maps["bbbbbbbb2222"].get_source(0), Some("small.ts"));
+
+        // A parse failure still spends the decoded bytes.
+        let maps = load_sourcemaps_within(&pool, &ids, 1, budget - 1)
+            .await
+            .unwrap();
+        assert!(maps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn budget_goes_to_the_first_ids_in_order() {
+        let pool = open_test_pool().await;
+        let first = store_map(&pool, "aaaaaaaa1111", "a.ts", 64).await;
+        let second = store_map(&pool, "bbbbbbbb2222", "b.ts", 64).await;
+        assert_eq!(first, second);
+
+        for order in [
+            ["bbbbbbbb2222", "aaaaaaaa1111"],
+            ["aaaaaaaa1111", "bbbbbbbb2222"],
+        ] {
+            let ids: Vec<String> = order.map(String::from).into();
+            let maps = load_sourcemaps_within(&pool, &ids, 1, first).await.unwrap();
+            assert_eq!(maps.keys().collect::<Vec<_>>(), vec![order[0]]);
+        }
     }
 
     #[test]

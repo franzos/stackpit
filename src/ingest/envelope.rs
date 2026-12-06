@@ -1,6 +1,7 @@
 use crate::ingest::auth;
 use crate::ingest::auth::SentryAuth;
 use crate::ingest::models::{ItemType, StorableAttachment, StorableEvent};
+use crate::ingest::parse_metric::{count_metric_rows, MAX_METRIC_ENTRIES};
 use crate::ingest::text::{clean_text, strip_nul};
 use anyhow::{bail, Result};
 use serde_json::Value;
@@ -95,6 +96,7 @@ pub fn parse(body: &[u8], project_id: u64, auth: &SentryAuth) -> Result<ParsedEn
 
     let mut item_count: usize = 0;
     let mut total_payload_bytes: usize = 0;
+    let mut metric_rows: usize = 0;
 
     while pos < body.len() {
         if item_count >= MAX_ENVELOPE_ITEMS {
@@ -198,6 +200,18 @@ pub fn parse(body: &[u8], project_id: u64, auth: &SentryAuth) -> Result<ParsedEn
             break;
         }
 
+        if item_type == ItemType::Metric {
+            let rows = count_metric_rows(payload_bytes);
+            if metric_rows + rows > MAX_METRIC_ENTRIES {
+                tracing::warn!(
+                    "envelope metric rows exceed cap ({} > {MAX_METRIC_ENTRIES}), skipping item",
+                    metric_rows + rows
+                );
+                continue;
+            }
+            metric_rows += rows;
+        }
+
         item_count += 1;
 
         if item_type == ItemType::Attachment {
@@ -275,10 +289,34 @@ fn extract_fields(
     }
 }
 
-/// Magnitude distinguishes s / ms / us / ns, normalized to seconds: seconds up
-/// to ~1e11 (year ~5138), milliseconds to 1e14, microseconds to 1e17,
-/// nanoseconds above.
+/// Relay's `max_secs_in_future` default.
+const MAX_SECS_IN_FUTURE: i64 = 60;
+
+/// Drift-corrected client timestamp, or `received` if it lands more than
+/// `MAX_SECS_IN_FUTURE` ahead of it.
+fn client_ts(ts: i64, drift: i64, received: i64) -> i64 {
+    let ts = ts.saturating_add(drift);
+    if ts > received.saturating_add(MAX_SECS_IN_FUTURE) {
+        received
+    } else {
+        ts
+    }
+}
+
+/// A number's magnitude distinguishes s / ms / us / ns, normalized to seconds:
+/// seconds up to ~1e11 (year ~5138), milliseconds to 1e14, microseconds to
+/// 1e17, nanoseconds above. A string is RFC 3339, or a date-time without
+/// offset read as UTC.
 fn timestamp_from_value(v: &Value) -> Option<i64> {
+    if let Some(s) = v.as_str() {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Some(dt.timestamp());
+        }
+        return chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f"))
+            .ok()
+            .map(|dt| dt.and_utc().timestamp());
+    }
     v.as_f64()
         .filter(|f| f.is_finite())
         .map(|f| {
@@ -391,8 +429,9 @@ fn extract_fields_head(
         .and_then(|v| v.as_str())
         .and_then(crate::ingest::ids::sanitize_id);
 
+    let received = chrono::Utc::now().timestamp();
     if let Some(ts) = head.timestamp.as_ref().and_then(timestamp_from_value) {
-        event.timestamp = ts + drift;
+        event.timestamp = client_ts(ts, drift, received);
     }
 
     event.level = head
@@ -484,8 +523,9 @@ fn extract_fields_full(
         .and_then(|v| v.as_str())
         .and_then(crate::ingest::ids::sanitize_id);
 
+    let received = chrono::Utc::now().timestamp();
     if let Some(ts) = json.get("timestamp").and_then(timestamp_from_value) {
-        event.timestamp = ts + drift;
+        event.timestamp = client_ts(ts, drift, received);
     }
 
     event.level = json
@@ -505,15 +545,15 @@ fn extract_fields_full(
 
     if *item_type == ItemType::Session {
         event.session_status = str_field(json.get("status"));
-        extract_session_bucket(&json, event, drift);
+        extract_session_bucket(&json, event, drift, received);
     } else if *item_type == ItemType::Sessions {
-        extract_session_aggregates(&json, event, drift);
+        extract_session_aggregates(&json, event, drift, received);
     } else if *item_type == ItemType::Transaction {
         extract_transaction_perf(&json, event, drift);
         let mut spans = crate::ingest::parse_span::extract_embedded_spans_from_value(&json);
         for span in &mut spans {
             if let Some(ts) = span.timestamp.as_mut() {
-                *ts += drift;
+                *ts = ts.saturating_add(drift);
             }
             shift_span_start(&mut span.fields, drift);
         }
@@ -583,14 +623,14 @@ fn shift_log_entries(entries: &mut [crate::ingest::parse_log::ParsedLogEntry], d
     }
     for entry in entries {
         if let Some(ts) = entry.timestamp.as_mut() {
-            *ts += drift;
+            *ts = ts.saturating_add(drift);
         }
     }
 }
 
 fn shift_span_start(fields: &mut crate::ingest::parse_span::SpanFields, drift: i64) {
     if let Some(start_ms) = fields.start_ms.as_mut() {
-        *start_ms += drift * 1000;
+        *start_ms = start_ms.saturating_add(drift * 1000);
     }
 }
 
@@ -632,7 +672,7 @@ fn extract_transaction_perf(json: &Value, event: &mut StorableEvent, drift: i64)
         .and_then(crate::ingest::parse_span::timestamp_secs)
         .filter(|f| f.is_finite());
 
-    event.start_ms = start.map(|s| (s * 1000.0).round() as i64 + drift * 1000);
+    event.start_ms = start.map(|s| ((s * 1000.0).round() as i64).saturating_add(drift * 1000));
 
     let measured = json
         .get("measurements")
@@ -658,7 +698,7 @@ fn session_attrs(json: &Value) -> (String, String) {
 }
 
 /// Parse a single `session` item into one SessionBucket.
-fn extract_session_bucket(json: &Value, event: &mut StorableEvent, drift: i64) {
+fn extract_session_bucket(json: &Value, event: &mut StorableEvent, drift: i64, received: i64) {
     let (release, environment) = session_attrs(json);
     let status = json.get("status").and_then(|v| v.as_str()).unwrap_or("ok");
     let errors = json.get("errors").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -678,15 +718,16 @@ fn extract_session_bucket(json: &Value, event: &mut StorableEvent, drift: i64) {
     // update contribute to the failure counters.
     let total = u64::from(init);
 
-    // The session's own start time is an rfc3339 string the generic timestamp
-    // path doesn't parse, so derive it here; otherwise every session buckets to
-    // the ingestion time and the daily trend collapses to one day.
+    // Bucket by the session's own start, not the update's arrival; otherwise
+    // the daily trend collapses to one day.
     let started_ts = json
         .get("started")
         .or_else(|| json.get("timestamp"))
         .and_then(|v| v.as_str())
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map_or(event.timestamp, |dt| dt.timestamp() + drift);
+        .map_or(event.timestamp, |dt| {
+            client_ts(dt.timestamp(), drift, received)
+        });
 
     event
         .session_buckets
@@ -704,7 +745,7 @@ fn extract_session_bucket(json: &Value, event: &mut StorableEvent, drift: i64) {
 }
 
 /// Parse a `sessions` aggregate item into one SessionBucket per `aggregates[]` entry.
-fn extract_session_aggregates(json: &Value, event: &mut StorableEvent, drift: i64) {
+fn extract_session_aggregates(json: &Value, event: &mut StorableEvent, drift: i64, received: i64) {
     let (release, environment) = session_attrs(json);
     let Some(aggregates) = json.get("aggregates").and_then(|v| v.as_array()) else {
         return;
@@ -727,7 +768,9 @@ fn extract_session_aggregates(json: &Value, event: &mut StorableEvent, drift: i6
             .get("started")
             .and_then(|v| v.as_str())
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map_or(event.timestamp, |dt| dt.timestamp() + drift);
+            .map_or(event.timestamp, |dt| {
+                client_ts(dt.timestamp(), drift, received)
+            });
 
         event
             .session_buckets
@@ -1188,6 +1231,29 @@ mod tests {
         assert_eq!(result.attachments.len(), 1);
         assert_eq!(result.attachments[0].filename, "file.txt");
         assert_eq!(result.attachments[0].data, data);
+    }
+
+    #[test]
+    fn metric_items_past_the_envelope_row_cap_are_dropped() {
+        let statsd: String = (0..6_000).map(|i| format!("m{i}:1|c\n")).collect();
+        let mut body = b"{}\n".to_vec();
+        for _ in 0..3 {
+            body.extend_from_slice(
+                format!("{{\"type\":\"statsd\",\"length\":{}}}\n", statsd.len()).as_bytes(),
+            );
+            body.extend_from_slice(statsd.as_bytes());
+            body.push(b'\n');
+        }
+        body.extend_from_slice(b"{\"type\":\"event\"}\n{\"event_id\":\"e1\"}\n");
+
+        let result = parse(&body, 1, &test_auth()).unwrap();
+        let metrics = result
+            .events
+            .iter()
+            .filter(|e| e.item_type == ItemType::Metric)
+            .count();
+        assert_eq!(metrics, 1);
+        assert_eq!(result.events.last().unwrap().item_type, ItemType::Event);
     }
 
     #[test]
@@ -1682,6 +1748,116 @@ mod tests {
             "a transaction's start must get the same correction as its child spans"
         );
         assert_eq!(event.parent_span_id, None);
+    }
+
+    // --- client timestamps ---
+
+    fn parse_one(item_type: &str, payload: &str) -> StorableEvent {
+        let body = format!("{{}}\n{{\"type\":\"{item_type}\"}}\n{payload}\n");
+        let mut result = parse(body.as_bytes(), 1, &test_auth()).unwrap();
+        assert_eq!(result.clock_drift_secs, 0);
+        result.events.remove(0)
+    }
+
+    fn now_secs() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    // 2026-11-10T12:00:00Z
+    const NOV_10_NOON: i64 = 1_794_312_000;
+
+    #[test]
+    fn rfc3339_event_timestamp_is_stored() {
+        for item_type in ["event", "transaction"] {
+            for ts in ["2026-11-10T12:00:00Z", "2026-11-10T12:00:00.250+00:00"] {
+                let event = parse_one(item_type, &format!(r#"{{"timestamp":"{ts}"}}"#));
+                assert_eq!(event.timestamp, NOV_10_NOON, "{item_type} {ts}");
+            }
+        }
+    }
+
+    #[test]
+    fn timezone_less_timestamp_string_is_read_as_utc() {
+        for ts in ["2026-11-10T12:00:00", "2026-11-10 12:00:00.5"] {
+            let event = parse_one("event", &format!(r#"{{"timestamp":"{ts}"}}"#));
+            assert_eq!(event.timestamp, NOV_10_NOON, "{ts}");
+        }
+    }
+
+    #[test]
+    fn unparseable_timestamp_string_keeps_receive_time() {
+        let before = now_secs();
+        let event = parse_one("event", r#"{"timestamp":"yesterday"}"#);
+        assert!((before..=now_secs()).contains(&event.timestamp));
+    }
+
+    #[test]
+    fn future_event_timestamp_becomes_receive_time() {
+        let future = chrono::Utc::now() + chrono::Duration::hours(1);
+        let numeric = future.timestamp().to_string();
+        let string = format!("\"{}\"", future.to_rfc3339());
+        for item_type in ["event", "transaction", "client_report"] {
+            for ts in [&numeric, &string] {
+                let before = now_secs();
+                let event = parse_one(item_type, &format!(r#"{{"timestamp":{ts}}}"#));
+                assert!(
+                    (before..=now_secs()).contains(&event.timestamp),
+                    "{item_type} {ts}: {}",
+                    event.timestamp
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timestamp_within_a_minute_of_now_is_kept() {
+        let ts = now_secs() + 30;
+        let event = parse_one("event", &format!(r#"{{"timestamp":{ts}}}"#));
+        assert_eq!(event.timestamp, ts);
+    }
+
+    #[test]
+    fn future_session_started_is_clamped() {
+        let started = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let payloads = [
+            (
+                "session",
+                format!(r#"{{"sid":"s1","init":true,"status":"ok","started":"{started}"}}"#),
+            ),
+            (
+                "sessions",
+                format!(r#"{{"aggregates":[{{"started":"{started}","exited":1}}]}}"#),
+            ),
+        ];
+        for (item_type, payload) in payloads {
+            let before = now_secs();
+            let event = parse_one(item_type, &payload);
+            let started_ts = event.session_buckets[0].started_ts;
+            assert!(
+                (before..=now_secs()).contains(&started_ts),
+                "{item_type}: {started_ts}"
+            );
+        }
+    }
+
+    #[test]
+    fn drift_overflow_saturates() {
+        let sent_at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let body = format!(
+            "{{\"sent_at\":\"{sent_at}\"}}\n{{\"type\":\"event\"}}\n{{\"timestamp\":{}}}\n",
+            i64::MIN
+        );
+        let result = parse(body.as_bytes(), 1, &test_auth()).unwrap();
+        assert!((-3605..=-3595).contains(&result.clock_drift_secs));
+        assert_eq!(result.events[0].timestamp, i64::MIN);
+    }
+
+    #[test]
+    fn future_after_drift_is_clamped() {
+        let before = now_secs();
+        let result = drifted_envelope("event", &format!(r#"{{"timestamp":{before}}}"#));
+        let ts = result.events[0].timestamp;
+        assert!((before..=now_secs()).contains(&ts), "ts={ts}");
     }
 
     #[test]

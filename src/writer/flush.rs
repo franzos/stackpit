@@ -1,8 +1,9 @@
 use crate::db::DbPool;
-use crate::ingest::models::StorableEvent;
+use crate::ingest::models::{StorableEvent, StorageBucket};
 use crate::ingest::parse_log::compress_log_bytes;
 use crate::queries::event_writes;
 use anyhow::Result;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use super::accumulator::Accumulators;
@@ -198,14 +199,7 @@ async fn do_flush_tx(
     let new_ids = do_flush_inner(&mut tx, batch).await?;
     timings.insert = insert_started.elapsed();
 
-    let mut scratch = Accumulators::new();
-    for msg in batch {
-        if let WriteMsg::Event(event) | WriteMsg::EventWithAttachments(event, _) = msg {
-            if new_ids.contains(&event.event_id) {
-                scratch.accumulate(event);
-            }
-        }
-    }
+    let scratch = accumulate_new(batch, &new_ids);
 
     if should_agg {
         *merged = true;
@@ -282,15 +276,26 @@ async fn do_insert_tx(pool: &DbPool, batch: &[WriteMsg]) -> Result<(Accumulators
     tx.commit().await?;
     timings.commit = commit_started.elapsed();
 
+    Ok((accumulate_new(batch, &new_ids), timings))
+}
+
+fn accumulate_new(batch: &[WriteMsg], new_ids: &HashSet<String>) -> Accumulators {
+    let mut unseen = new_ids.clone();
     let mut scratch = Accumulators::new();
     for msg in batch {
         if let WriteMsg::Event(event) | WriteMsg::EventWithAttachments(event, _) = msg {
-            if new_ids.contains(&event.event_id) {
+            // The insert keeps the first row for an id, so only that message counts.
+            let is_new = if event.item_type.storage_bucket() == StorageBucket::Events {
+                unseen.remove(&event.event_id)
+            } else {
+                new_ids.contains(&event.event_id)
+            };
+            if is_new {
                 scratch.accumulate(event);
             }
         }
     }
-    Ok((scratch, timings))
+    scratch
 }
 
 /// Post-commit protocol for an aggregation flush: clear the drained deltas, reset the flush timer and failure window, and emit notifications.
@@ -312,7 +317,7 @@ fn finalize_agg_flush(
 async fn do_flush_inner(
     tx: &mut sqlx::Transaction<'_, crate::db::Db>,
     batch: &[WriteMsg],
-) -> Result<std::collections::HashSet<String>> {
+) -> Result<HashSet<String>> {
     let mut all_events: Vec<&StorableEvent> = Vec::with_capacity(batch.len());
     let mut attachment_msgs: Vec<usize> = Vec::new();
 

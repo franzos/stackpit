@@ -225,6 +225,9 @@ pub async fn validate_project_key(
     if !key_shape_ok(sentry_key) {
         return Err(AuthError::Denied("project or key denied"));
     }
+    if i64::try_from(project_id).is_err() {
+        return Err(AuthError::Denied("project or key denied"));
+    }
 
     // Compute all comparisons before branching to avoid leaking info through timing.
     if let Some(entry) = state.auth_cache.get(sentry_key) {
@@ -296,7 +299,7 @@ pub async fn validate_project_key(
                         },
                     );
                 }
-                _ => {
+                Ok(_) => {
                     negative_cache_insert(
                         state,
                         sentry_key,
@@ -304,6 +307,10 @@ pub async fn validate_project_key(
                         Denial::Denied("project or key denied"),
                     );
                     return Err(AuthError::Denied("project or key denied"));
+                }
+                Err(e) => {
+                    tracing::warn!("closed-mode auth: DB lookup failed: {e}");
+                    return Err(AuthError::InternalError);
                 }
             }
         }
@@ -339,6 +346,15 @@ pub async fn validate_project_key(
                             Denial::Denied("unknown key for existing project"),
                         );
                         return Err(AuthError::Denied("unknown key for existing project"));
+                    }
+                    if project_id > queries::projects::MAX_AUTO_PROVISION_ID {
+                        negative_cache_insert(
+                            state,
+                            sentry_key,
+                            project_id,
+                            Denial::Denied("project id out of range"),
+                        );
+                        return Err(AuthError::Denied("project id out of range"));
                     }
                     let project_count = cached_project_count(state).await;
                     if project_count >= state.config.filter.max_projects {
@@ -588,6 +604,59 @@ mod tests {
         let (state, _channels) = crate::server::AppState::for_test(pool);
         let result = validate_project_key(&state, "abc\0def", 1).await;
         assert!(matches!(result, Err(AuthError::Denied(_))));
+    }
+
+    #[tokio::test]
+    async fn ids_above_i64_max_are_denied_before_the_database() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        pool.close().await;
+        let (state, _channels) = crate::server::AppState::for_test(pool);
+        for id in [i64::MAX as u64 + 1, u64::MAX] {
+            let result = validate_project_key(&state, "abcdef", id).await;
+            assert!(matches!(result, Err(AuthError::Denied(_))), "id {id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn open_mode_refuses_to_autoprovision_above_half_i64_max() {
+        use crate::queries::projects::{get_project_status, MAX_AUTO_PROVISION_ID};
+
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (state, _channels) = crate::server::AppState::for_test(pool.clone());
+        let over = MAX_AUTO_PROVISION_ID + 1;
+
+        let result = validate_project_key(&state, "overkey", over).await;
+        assert!(matches!(result, Err(AuthError::Denied(_))));
+        assert!(get_project_status(&pool, over).await.unwrap().is_none());
+        assert!(state
+            .negative_auth_cache
+            .get(&("overkey".to_owned(), over))
+            .is_some());
+
+        let result = validate_project_key(&state, "capkey", MAX_AUTO_PROVISION_ID).await;
+        assert!(result.is_ok());
+        assert!(get_project_status(&pool, MAX_AUTO_PROVISION_ID)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn closed_mode_key_lookup_failure_is_a_500_and_not_cached() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        sqlx::query("DROP TABLE project_keys")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (mut state, _channels) = crate::server::AppState::for_test(pool);
+        let mut config = crate::config::Config::default();
+        config.filter.mode = RegistrationMode::Closed;
+        state.config = Arc::new(config);
+
+        let result = validate_project_key(&state, "somekey", 1).await;
+        assert!(matches!(result, Err(AuthError::InternalError)));
+        assert!(state.negative_auth_cache.is_empty());
     }
 
     #[test]

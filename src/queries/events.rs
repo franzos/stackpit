@@ -568,47 +568,50 @@ pub async fn tail_events(
         .collect()
 }
 
-/// Tag facets for an issue -- grouped by key, top 5 values each.
+const TAG_TOTALS_SQL: &str = "SELECT tag_key, CAST(SUM(count) AS BIGINT) AS total \
+     FROM issue_tag_values \
+     WHERE project_id = ?1 AND fingerprint = ?2 \
+     GROUP BY tag_key ORDER BY tag_key LIMIT 200";
+
+const TAG_TOP_VALUES_SQL: &str = "SELECT tag_value, count FROM issue_tag_values \
+     WHERE project_id = ?1 AND fingerprint = ?2 AND tag_key = ?3 \
+     ORDER BY count DESC LIMIT 5";
+
+/// Tag facets for an issue: up to 200 keys, each with its total and top 5 values.
 pub async fn get_tag_facets(
     pool: &crate::db::DbPool,
     project_id: u64,
     fingerprint: &str,
 ) -> Result<Vec<TagFacet>> {
-    let rows = sqlx::query(sql!(
-        "SELECT tag_key, tag_value, count
-         FROM issue_tag_values
-         WHERE project_id = ?1 AND fingerprint = ?2
-         ORDER BY tag_key, count DESC
-         LIMIT 1000"
-    ))
-    .bind(project_id as i64)
-    .bind(fingerprint)
-    .fetch_all(pool)
-    .await?;
+    let mut conn = pool.acquire().await?;
+    let totals = sqlx::query(crate::db::dyn_sql(TAG_TOTALS_SQL))
+        .bind(project_id as i64)
+        .bind(fingerprint)
+        .fetch_all(&mut *conn)
+        .await?;
 
-    let mut facets: Vec<TagFacet> = Vec::new();
-    let mut current_key: Option<String> = None;
-
-    for row in &rows {
+    // One query per key: a correlated subquery reads every value of the key on Postgres.
+    let mut facets = Vec::with_capacity(totals.len());
+    for row in totals {
         let key: String = row.get("tag_key");
-        let value: String = row.get("tag_value");
-        let count: i64 = row.get("count");
-        let count = count as u64;
-
-        if current_key.as_deref() != Some(&key) {
-            facets.push(TagFacet {
-                key: key.clone(),
-                top_values: Vec::new(),
-                total_count: 0,
-            });
-            current_key = Some(key);
-        }
-
-        let facet = facets.last_mut().unwrap();
-        facet.total_count += count;
-        if facet.top_values.len() < 5 {
-            facet.top_values.push(TagFacetValue { value, count });
-        }
+        let total: i64 = row.get("total");
+        let top_values = sqlx::query(crate::db::dyn_sql(TAG_TOP_VALUES_SQL))
+            .bind(project_id as i64)
+            .bind(fingerprint)
+            .bind(&key)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .map(|row| TagFacetValue {
+                value: row.get("tag_value"),
+                count: row.get::<i64, _>("count") as u64,
+            })
+            .collect();
+        facets.push(TagFacet {
+            key,
+            top_values,
+            total_count: total as u64,
+        });
     }
 
     Ok(facets)
@@ -1753,5 +1756,84 @@ mod tests {
             plan.iter().any(|d| d.contains(&pk_index("event_payloads"))),
             "{plan:#?}"
         );
+    }
+
+    async fn seed_tag_values(pool: &crate::db::DbPool, rows: &[(&str, String, i64)]) {
+        let mut tx = pool.begin().await.unwrap();
+        for (key, value, count) in rows {
+            sqlx::query(sql!(
+                "INSERT INTO issue_tag_values (project_id, fingerprint, tag_key, tag_value, count)
+                 VALUES (1, 'fp-tags', ?1, ?2, ?3)"
+            ))
+            .bind(key)
+            .bind(value)
+            .bind(count)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tag_facets_keep_every_key_next_to_a_high_cardinality_key() {
+        let pool = open_test_db().await;
+        let mut rows: Vec<(&str, String, i64)> = (1..=1200)
+            .map(|i| ("aaa_user", format!("u{i:04}"), i))
+            .collect();
+        rows.extend([
+            ("mid", "a".to_string(), 30),
+            ("mid", "b".to_string(), 20),
+            ("zzz_last", "x".to_string(), 7),
+        ]);
+        seed_tag_values(&pool, &rows).await;
+
+        let facets = get_tag_facets(&pool, 1, "fp-tags").await.unwrap();
+
+        let keys: Vec<&str> = facets.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, ["aaa_user", "mid", "zzz_last"]);
+        let user = &facets[0];
+        let top: Vec<(&str, u64)> = user
+            .top_values
+            .iter()
+            .map(|v| (v.value.as_str(), v.count))
+            .collect();
+        assert_eq!(
+            top,
+            [
+                ("u1200", 1200),
+                ("u1199", 1199),
+                ("u1198", 1198),
+                ("u1197", 1197),
+                ("u1196", 1196)
+            ]
+        );
+        assert_eq!(user.total_count, (1..=1200u64).sum::<u64>());
+        assert_eq!(facets[1].total_count, 50);
+        assert_eq!(facets[1].top_values.len(), 2);
+        assert_eq!(facets[2].total_count, 7);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn tag_facet_plans_read_the_count_index_without_sorting() {
+        let pool = open_test_db().await;
+        seed_tag_values(&pool, &[("k", "v".to_string(), 1)]).await;
+
+        let mut tx = plan_tx(&pool, &["issue_tag_values"]).await;
+        let totals = query_plan(&mut *tx, TAG_TOTALS_SQL, |q| q.bind(1i64).bind("fp-tags")).await;
+        let top = query_plan(&mut *tx, TAG_TOP_VALUES_SQL, |q| {
+            q.bind(1i64).bind("fp-tags").bind("k")
+        })
+        .await;
+
+        for plan in [totals, top] {
+            assert!(
+                plan.iter()
+                    .any(|d| d.contains("idx_issue_tag_values_project_fp_key_count")),
+                "{plan:#?}"
+            );
+            assert!(!sorts(&plan), "{plan:#?}");
+        }
     }
 }

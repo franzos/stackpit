@@ -11,3 +11,11 @@ reason = "crypto-bigint 0.5 via elliptic-curve 0.13: timing leaks on secret oper
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0459"
 reason = "libsqlite3-sys via sqlx-sqlite: needs a crafted db/-wal pair; Stackpit opens only its own database files, and sqlx 0.9.0 caps libsqlite3-sys below the fixed 0.39"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+reason = "curve25519-dalek 4.1.3: the affected AVX-512 backend only builds on a nightly compiler; the fix ships only in 5.1"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono: unmaintained notice, no upgrade available"

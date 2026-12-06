@@ -20,7 +20,7 @@ pub async fn handle(
 ) -> impl IntoResponse {
     let auth = match authenticate_and_prefilter(&state, &headers, &uri, project_id, addr).await {
         Ok(a) => a,
-        Err(resp) => return resp,
+        Err(reject) => return reject.response,
     };
 
     let event_id = uuid::Uuid::new_v4().to_string();

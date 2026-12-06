@@ -1,5 +1,7 @@
+use axum::body::Bytes;
+use axum::extract::{FromRequest, Request};
 use axum::http::{HeaderMap, Uri};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 
 use crate::filter::{FilterEngine, FilterVerdict, PreFilterReject};
 use crate::ingest::auth::SentryAuth;
@@ -9,6 +11,29 @@ use crate::util::network;
 
 use super::responses::{rate_limited_response_with_retry, sentry_response};
 
+/// A rejection from [`authenticate_and_prefilter`], raised before the body is read.
+pub struct PreBodyReject {
+    pub response: Response,
+    /// Hyper resets a connection whose body is unread, so a client with an accepted key gets its body drained first.
+    pub drain_body: bool,
+}
+
+impl PreBodyReject {
+    fn without_body(response: Response) -> Self {
+        Self {
+            response,
+            drain_body: false,
+        }
+    }
+
+    pub async fn respond(self, request: Request, state: &AppState) -> Response {
+        if self.drain_body {
+            let _ = Bytes::from_request(request, state).await;
+        }
+        self.response
+    }
+}
+
 #[allow(clippy::result_large_err)]
 pub async fn authenticate_and_prefilter(
     state: &AppState,
@@ -16,12 +41,14 @@ pub async fn authenticate_and_prefilter(
     uri: &Uri,
     project_id: u64,
     addr: std::net::SocketAddr,
-) -> Result<SentryAuth, axum::response::Response> {
+) -> Result<SentryAuth, PreBodyReject> {
     // Per-IP auth-failure cutoff: an IP flooding bad keys is rejected before any DB lookup, and successful auth records nothing so a valid key is never limited.
     let client_ip = network::extract_client_ip(headers, Some(addr), &state.trusted_proxies);
     if let Some(ip) = client_ip.as_deref() {
         if state.ingest_failure_limiter.is_over_budget(ip) {
-            return Err(rate_limited_response_with_retry(60).into_response());
+            return Err(PreBodyReject::without_body(
+                rate_limited_response_with_retry(60).into_response(),
+            ));
         }
     }
 
@@ -34,7 +61,7 @@ pub async fn authenticate_and_prefilter(
                     state.ingest_failure_limiter.record_failure(ip);
                 }
             }
-            return Err(resp);
+            return Err(PreBodyReject::without_body(resp));
         }
     };
     pre_filter(
@@ -84,19 +111,25 @@ pub fn pre_filter(
     sentry_key: &str,
     project_id: u64,
     client_ip: Option<&str>,
-) -> Result<(), axum::response::Response> {
+) -> Result<(), PreBodyReject> {
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok());
 
-    match filter_engine.pre_filter_check(sentry_key, project_id, ua, client_ip) {
-        Ok(()) => Ok(()),
-        Err(PreFilterReject::RateLimited(retry_after)) => {
-            Err(rate_limited_response_with_retry(retry_after).into_response())
-        }
-        Err(PreFilterReject::DroppedUserAgent | PreFilterReject::DroppedIp) => {
-            let placeholder = uuid::Uuid::new_v4().to_string();
-            Err(sentry_response(&placeholder).into_response())
-        }
-    }
+    let reject = match filter_engine.pre_filter_check(sentry_key, project_id, ua, client_ip) {
+        Ok(()) => return Ok(()),
+        Err(reject) => reject,
+    };
+    let placeholder = || sentry_response(&uuid::Uuid::new_v4().to_string()).into_response();
+    Err(match reject {
+        PreFilterReject::RateLimited(retry_after) => PreBodyReject {
+            response: rate_limited_response_with_retry(retry_after).into_response(),
+            drain_body: true,
+        },
+        PreFilterReject::DroppedUserAgent => PreBodyReject {
+            response: placeholder(),
+            drain_body: true,
+        },
+        PreFilterReject::DroppedIp => PreBodyReject::without_body(placeholder()),
+    })
 }
 
 #[cfg(test)]

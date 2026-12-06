@@ -1,5 +1,5 @@
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::IntoResponse;
 
@@ -17,11 +17,15 @@ pub async fn handle(
     Path(project_id): Path<u64>,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> impl IntoResponse {
     let auth = match authenticate_and_prefilter(&state, &headers, &uri, project_id, addr).await {
         Ok(a) => a,
-        Err(resp) => return resp,
+        Err(reject) => return reject.respond(request, &state).await,
+    };
+    let body = match Bytes::from_request(request, &state).await {
+        Ok(b) => b,
+        Err(rejection) => return rejection.into_response(),
     };
 
     let parsed = match parse_with_size_gate(&body, || envelope::parse(&body, project_id, &auth)) {

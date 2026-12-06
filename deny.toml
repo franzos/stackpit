@@ -21,4 +21,9 @@ ignore = [
     # page-cache memory on a crafted db/-wal pair. Stackpit opens only its own
     # database files. sqlx 0.9.0 caps libsqlite3-sys below the fixed 0.39.
     "RUSTSEC-2026-0459",
+    # curve25519-dalek 4.1.3: the affected AVX-512 backend only builds on a
+    # nightly compiler; the fix ships only in 5.1.
+    "RUSTSEC-2026-0620",
+    # chrono: unmaintained notice, no upgrade available.
+    "RUSTSEC-2026-0543",
 ]

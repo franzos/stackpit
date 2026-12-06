@@ -12,7 +12,26 @@ pub type MetricRow = (
     Option<i64>,
 );
 
-const MAX_METRIC_ENTRIES: usize = 10_000;
+pub(crate) const MAX_METRIC_ENTRIES: usize = 10_000;
+
+/// Upper bound on the rows `parse_metric_payload` yields for `payload`,
+/// capped at `MAX_METRIC_ENTRIES`.
+pub(crate) fn count_metric_rows(payload: &[u8]) -> usize {
+    use serde::de::IgnoredAny;
+
+    let json = if let Ok(arr) = serde_json::from_slice::<Vec<IgnoredAny>>(payload) {
+        arr.len().min(MAX_METRIC_ENTRIES)
+    } else {
+        usize::from(serde_json::from_slice::<IgnoredAny>(payload).is_ok())
+    };
+    // IgnoredAny accepts some JSON that Value rejects, which then parses as statsd.
+    let statsd = payload
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+        .take(MAX_METRIC_ENTRIES)
+        .count();
+    json.max(statsd)
+}
 
 /// Parse a metric payload into normalized rows. `bucket_timestamp` is `Some`
 /// when the bucket includes its own timestamp.
@@ -208,6 +227,35 @@ mod tests {
 
         let compressed = zstd::encode_all(json.as_slice(), 3).unwrap();
         assert!(parse_metric_payload(&compressed).is_empty());
+    }
+
+    #[test]
+    fn count_metric_rows_bounds_array_object_and_statsd() {
+        let array = format!("[{}]", [r#"{"name":"a","value":1}"#; 3].join(","));
+        assert_eq!(count_metric_rows(array.as_bytes()), 3);
+        assert_eq!(parse_metric_payload(array.as_bytes()).len(), 3);
+
+        let object = br#"{"mri":"c:custom/a@none","value":1}"#;
+        assert_eq!(count_metric_rows(object), 1);
+        assert_eq!(parse_metric_payload(object).len(), 1);
+
+        let statsd = b"a:1|c\n\n  \nb:2|g\r\nc:3|d\n";
+        assert_eq!(count_metric_rows(statsd), 3);
+        assert_eq!(parse_metric_payload(statsd).len(), 3);
+
+        let six_k: String = (0..6_000).map(|i| format!("m{i}:1|c\n")).collect();
+        assert_eq!(count_metric_rows(six_k.as_bytes()), 6_000);
+        assert_eq!(parse_metric_payload(six_k.as_bytes()).len(), 6_000);
+
+        let over: String = "m:1|c\n".repeat(MAX_METRIC_ENTRIES + 5);
+        assert_eq!(count_metric_rows(over.as_bytes()), MAX_METRIC_ENTRIES);
+        let big_array = format!("[{}]", vec!["0"; MAX_METRIC_ENTRIES + 5].join(","));
+        assert_eq!(count_metric_rows(big_array.as_bytes()), MAX_METRIC_ENTRIES);
+
+        // Valid for IgnoredAny, rejected by Value, so it parses as statsd lines.
+        let out_of_range = format!("[1e999{}]", "\n,0".repeat(50));
+        assert_eq!(parse_metric_payload(out_of_range.as_bytes()).len(), 51);
+        assert!(count_metric_rows(out_of_range.as_bytes()) >= 51);
     }
 
     #[test]

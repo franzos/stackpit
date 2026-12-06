@@ -782,6 +782,119 @@ mod tests {
         assert_eq!(row.0, 2, "retried event_id must not inflate issue count");
     }
 
+    /// Inserts one batch and runs the aggregation flush for it on either backend.
+    async fn flush_and_aggregate(pool: &DbPool, mut batch: Vec<WriteMsg>) {
+        #[cfg(all(feature = "sqlite", not(feature = "postgres")))]
+        {
+            let mut acc = Accumulators::new();
+            acc.last_flush = std::time::Instant::now() - std::time::Duration::from_secs(2);
+            assert!(flush_batch(pool, &mut batch, &mut acc, None).await);
+        }
+        #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+        {
+            let mut scratch = flush::flush_batch_insert_only(pool, &mut batch)
+                .await
+                .expect("insert-only flush must succeed");
+            flush_aggregation(pool, &mut scratch, None).await.unwrap();
+        }
+    }
+
+    async fn issue_counts(pool: &DbPool, fingerprint: &str) -> Vec<(i64, i64)> {
+        sqlx::query_as(db::sql!(
+            "SELECT project_id, event_count FROM issues WHERE fingerprint = ?1 ORDER BY project_id"
+        ))
+        .bind(fingerprint)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duplicate_event_id_in_one_batch_counts_once() {
+        let pool = test_pool().await;
+        let batch = (0..3)
+            .map(|_| {
+                let mut e = make_event("dupbatch1");
+                e.fingerprint = Some("dupbatch_fp".to_string());
+                e.tags = vec![("browser".to_string(), "chrome".to_string())];
+                WriteMsg::Event(e)
+            })
+            .collect();
+        flush_and_aggregate(&pool, batch).await;
+
+        let rows: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM events WHERE event_id = 'dupbatch1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows.0, 1);
+        assert_eq!(issue_counts(&pool, "dupbatch_fp").await, vec![(1, 1)]);
+        assert_eq!(
+            tag_rows(&pool, "dupbatch_fp", "browser").await,
+            vec![("chrome".to_string(), 1)]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_event_id_from_two_projects_counts_for_the_stored_one() {
+        let pool = test_pool().await;
+        let batch = [2, 1]
+            .into_iter()
+            .map(|project_id| {
+                let mut e = make_event("xpbatch1");
+                e.project_id = project_id;
+                e.fingerprint = Some("xpbatch_fp".to_string());
+                WriteMsg::Event(e)
+            })
+            .collect();
+        flush_and_aggregate(&pool, batch).await;
+
+        let stored: Vec<(i64,)> =
+            sqlx::query_as("SELECT project_id FROM events WHERE event_id = 'xpbatch1'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored,
+            vec![(2,)],
+            "the first message in the batch is stored"
+        );
+        assert_eq!(issue_counts(&pool, "xpbatch_fp").await, vec![(2, 1)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn span_with_the_same_id_does_not_swallow_the_event() {
+        for span_first in [true, false] {
+            let pool = test_pool().await;
+            let mut event = make_event("spanev1");
+            event.fingerprint = Some("spanev_fp".to_string());
+            let mut span = make_event("spanev1");
+            span.item_type = crate::ingest::models::ItemType::Span;
+            span.release = Some("span@1.0".to_string());
+            let (event, span) = (WriteMsg::Event(event), WriteMsg::Event(span));
+            let batch = if span_first {
+                vec![span, event]
+            } else {
+                vec![event, span]
+            };
+            flush_and_aggregate(&pool, batch).await;
+
+            assert_eq!(
+                issue_counts(&pool, "spanev_fp").await,
+                vec![(1, 1)],
+                "span_first={span_first}"
+            );
+            // A span sharing a newly inserted event's id is accumulated, whatever its position.
+            let releases: (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM releases WHERE project_id = 1 AND version = 'span@1.0'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(releases.0, 1, "span_first={span_first}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_events_same_fingerprint_increments_count() {
         let pool = test_pool().await;

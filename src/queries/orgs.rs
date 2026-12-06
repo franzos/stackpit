@@ -152,7 +152,10 @@ pub async fn org_by_ext(pool: &DbPool, ext_iss: &str, ext_org_id: &str) -> Resul
 }
 
 // DO NOTHING: never overwrites existing role; use set_member_role for that.
-pub async fn add_member(pool: &DbPool, user_id: i64, org_id: i64, role: Role) -> Result<()> {
+pub async fn add_member<'e, E>(executor: E, user_id: i64, org_id: i64, role: Role) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = crate::db::Db>,
+{
     let now = chrono::Utc::now().timestamp();
     sqlx::query(sql!(
         "INSERT INTO organization_members (user_id, org_id, role, joined_at) \
@@ -162,7 +165,7 @@ pub async fn add_member(pool: &DbPool, user_id: i64, org_id: i64, role: Role) ->
     .bind(org_id)
     .bind(role.as_str())
     .bind(now)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -410,18 +413,35 @@ pub async fn accept_invite(
     }
 
     let role = Role::parse(&role_str);
-    add_member(pool, user_id, org_id, role).await?;
+    claim_invite(pool, invite_id, org_id, role, user_id, now).await?;
+    Ok(org_id)
+}
 
-    sqlx::query(sql!(
-        "UPDATE invites SET accepted_by = ?1, accepted_at = ?2 WHERE invite_id = ?3"
+async fn claim_invite(
+    pool: &DbPool,
+    invite_id: i64,
+    org_id: i64,
+    role: Role,
+    user_id: i64,
+    now: i64,
+) -> Result<(), AcceptInviteError> {
+    let mut tx = crate::db::begin_write(pool).await?;
+    let claimed = sqlx::query(sql!(
+        "UPDATE invites SET accepted_by = ?1, accepted_at = ?2 \
+         WHERE invite_id = ?3 AND accepted_at IS NULL"
     ))
     .bind(user_id)
     .bind(now)
     .bind(invite_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-
-    Ok(org_id)
+    if claimed.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Err(AcceptInviteError::AlreadyAccepted);
+    }
+    add_member(&mut *tx, user_id, org_id, role).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Fetches invite display data by raw token for the accept page. Does not modify state.
@@ -1765,6 +1785,102 @@ mod tests {
             matches!(err, AcceptInviteError::AlreadyAccepted),
             "expected already-accepted rejection, got: {err}"
         );
+    }
+
+    async fn member_count(pool: &DbPool, org_id: i64) -> i64 {
+        sqlx::query_scalar::<_, i64>(sql!(
+            "SELECT COUNT(*) FROM organization_members WHERE org_id = ?1"
+        ))
+        .bind(org_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stale_claim_is_refused_and_adds_no_member() {
+        let pool = crate::db::open_test_pool().await;
+        let owner =
+            crate::queries::users::upsert_from_oidc(&pool, "iss", "sub-stale-own", None, None)
+                .await
+                .unwrap();
+        let first =
+            crate::queries::users::upsert_from_oidc(&pool, "iss", "sub-stale-1", None, None)
+                .await
+                .unwrap();
+        let second =
+            crate::queries::users::upsert_from_oidc(&pool, "iss", "sub-stale-2", None, None)
+                .await
+                .unwrap();
+        let org_id = insert_native_org(&pool, "native-stale").await;
+        let token = create_invite(&pool, org_id, Role::Member, None, owner.user_id, 3600)
+            .await
+            .unwrap();
+        let invite_id: i64 =
+            sqlx::query_scalar(sql!("SELECT invite_id FROM invites WHERE org_id = ?1"))
+                .bind(org_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        accept_invite(&pool, &token, first.user_id, None)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        let err = claim_invite(&pool, invite_id, org_id, Role::Member, second.user_id, now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AcceptInviteError::AlreadyAccepted),
+            "got {err}"
+        );
+        assert!(list_memberships(&pool, second.user_id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|m| m.org_id != org_id));
+    }
+
+    #[tokio::test]
+    async fn eight_concurrent_accepts_admit_exactly_one() {
+        let pool = crate::db::open_test_pool().await;
+        let owner =
+            crate::queries::users::upsert_from_oidc(&pool, "iss", "sub-race-own", None, None)
+                .await
+                .unwrap();
+        let org_id = insert_native_org(&pool, "native-race").await;
+        let token = create_invite(&pool, org_id, Role::Member, None, owner.user_id, 3600)
+            .await
+            .unwrap();
+        let mut users = Vec::new();
+        for i in 0..8 {
+            let u = crate::queries::users::upsert_from_oidc(
+                &pool,
+                "iss",
+                &format!("sub-race-{i}"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            users.push(u.user_id);
+        }
+
+        let results = futures::future::join_all(
+            users
+                .iter()
+                .map(|&uid| accept_invite(&pool, &token, uid, None)),
+        )
+        .await;
+
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        let taken = results
+            .iter()
+            .filter(|r| matches!(r, Err(AcceptInviteError::AlreadyAccepted)))
+            .count();
+        assert_eq!((ok, taken), (1, 7), "results: {results:?}");
+        assert_eq!(member_count(&pool, org_id).await, 1);
     }
 
     #[tokio::test]

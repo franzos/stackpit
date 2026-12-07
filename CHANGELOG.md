@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.22] - 2026-12-07
+
+### Changed
+- Docs: `http` issuer rule, `sslmode=require`, build requirements
+- Generated config notes that `signing_algorithms` narrows MCP token algorithms
+
 ## [0.4.21] - 2026-12-07
 
 ### Added
@@ -12,6 +18,7 @@
 - `server.admin_token` must be at least 32 characters
 - Outbound TLS prefers post-quantum key exchange (X25519MLKEM768)
 - RSA keys below 2048 bits are refused for OIDC tokens
+- Webhook secrets starting with `whsec_` must be valid base64
 
 ## [0.4.20] - 2026-12-06
 

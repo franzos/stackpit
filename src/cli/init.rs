@@ -80,8 +80,8 @@ rate_limit = 300
 # Token validation order (the admin token is NOT accepted here: MCP requires a
 # token the authorization server issued for this resource):
 #   1. JWT access tokens — verified against the IdP's JWKS with the signing
-#      algorithms its discovery document advertises (recommended; Hydra's
-#      default since the JWT-by-default flip)
+#      algorithms its discovery document advertises, narrowed by
+#      signing_algorithms (recommended; Hydra's default since the JWT-by-default flip)
 #   2. Opaque tokens — RFC 7662 introspection (admin URL preferred;
 #      discovery's `introspection_endpoint` as fallback)
 #

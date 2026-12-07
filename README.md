@@ -224,7 +224,7 @@ This project wouldn't be possible without [Sentry](https://sentry.io) and is not
 
 ## Building
 
-Requires Rust 1.94+ (sqlx 0.9's floor).
+Requires Rust 1.94+ (sqlx 0.9's floor) and a C toolchain: the bundled SQLite and aws-lc-sys compile from C source.
 
 ```bash
 cargo build --release

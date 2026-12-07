@@ -110,7 +110,7 @@ SQLite is the default, but you can point stackpit at a PostgreSQL database inste
 database_url = "postgres://user:pass@localhost/stackpit"
 ```
 
-For a database on another host, add `sslmode=verify-full` so the connection uses TLS and checks the server certificate and hostname against the bundled Mozilla roots; add `sslrootcert=/path/to/ca.pem` for a private CA. Without `sslmode` the connection uses TLS only when the server offers it, without verifying the certificate:
+For a database on another host, add `sslmode=verify-full` so the connection uses TLS and checks the server certificate and hostname against the bundled Mozilla roots; add `sslrootcert=/path/to/ca.pem` for a private CA. `sslmode=require` insists on TLS but doesn't verify the certificate, and without `sslmode` the connection uses TLS only when the server offers it, also without verifying the certificate:
 
 ```toml
 [storage]
@@ -237,6 +237,8 @@ redirect_uri  = "https://stackpit.example.com/web/auth/callback"
 # scopes      = ["openid", "email", "profile", "offline_access", "orgs"]  # default: openid email profile
 # web_audience = "stackpit-web"                         # optional, Hydra/Forseti only
 ```
+
+`issuer_url` must be `https://`. `http://` is accepted only for `localhost`, `127.0.0.1`, `[::1]` and `host.containers.internal`, for an IdP running on the same machine.
 
 `scopes` defaults to `openid email profile`. Add `offline_access` for refresh tokens where the IdP supports it (Hydra and Forseti do; Google and Entra don't). Against Keycloak, leave it out: when stackpit is the only client in a sign-in that asks for it, Keycloak keeps just an offline session, which ends its single sign-on and makes logout at Keycloak fail.
 

@@ -216,6 +216,7 @@ async fn run_digest_cycle(
                 environment: None,
                 environments: Vec::new(),
                 event_id: String::new(),
+                message_id: crate::notify::new_message_id(),
                 digest: Some(crate::notify::DigestPayload {
                     period_start,
                     period_end,
@@ -244,6 +245,7 @@ async fn run_digest_cycle(
                     environment: None,
                     environments: Vec::new(),
                     event_id: String::new(),
+                    message_id: crate::notify::new_message_id(),
                     digest: Some(crate::notify::DigestPayload {
                         period_start,
                         period_end,

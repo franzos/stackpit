@@ -7,8 +7,8 @@ version = 2
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
 ignore = [
-    # rsa (via openidconnect): Marvin timing sidechannel on RSA *decryption*.
-    # We only verify RS256 id_token/JWKS signatures with the IdP's public key —
+    # rsa (via openidconnect, jsonwebtoken): Marvin timing sidechannel on RSA *decryption*.
+    # We only verify RS256/384/512 and PS256/384/512 signatures with the IdP's public key —
     # no private-key decryption — so the key-recovery attack doesn't apply. No
     # fixed rsa release exists yet.
     "RUSTSEC-2023-0071",

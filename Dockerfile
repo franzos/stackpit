@@ -2,9 +2,10 @@
 
 # Build stage. One Dockerfile, two backends selected via DB_FEATURE
 # (sqlite|postgres) — Stackpit's db features are mutually exclusive, so each
-# image bundles exactly one. sqlx is pure-Rust over rustls (no libpq/OpenSSL);
-# the sqlite backend statically compiles bundled libsqlite3, which needs a C
-# toolchain — already present in the rust image.
+# image bundles exactly one. sqlx is pure Rust (no libpq/OpenSSL), with TLS
+# from rustls on aws-lc-rs; aws-lc-sys and the sqlite backend's bundled
+# libsqlite3 compile from C source, which needs a C toolchain — already
+# present in the rust image.
 FROM rust:1-slim-trixie AS builder
 ARG DB_FEATURE=sqlite
 WORKDIR /app

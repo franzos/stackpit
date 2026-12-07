@@ -1,4 +1,5 @@
 use anyhow::Result;
+use oidc_relying_party::algorithms::{SigningAlgorithm, ASYMMETRIC_ALGORITHMS};
 use polymail::ProviderConfig;
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -290,6 +291,9 @@ pub struct OAuthConfig {
     /// discovery (prefers client_secret_basic). Accepts `client_secret_basic`
     /// (alias `basic`) or `client_secret_post` (alias `post`).
     pub token_endpoint_auth_method: Option<String>,
+    /// JWA names accepted on ID, logout and MCP tokens. Empty = all the IdP lists.
+    #[serde(default)]
+    pub signing_algorithms: Vec<String>,
     /// Absolute browser-session lifetime (seconds), counted from login. A
     /// token refresh does not extend it; past this age the user logs in
     /// again, which also re-reads the IdP's org claims. `0` disables. Default 30d.
@@ -513,6 +517,32 @@ impl OAuthConfig {
             || self.client_secret.is_some()
             || self.redirect_uri.is_some()
     }
+
+    /// `signing_algorithms` parsed; `None` when unset.
+    pub fn signing_algorithms(&self) -> Result<Option<Vec<SigningAlgorithm>>> {
+        if self.signing_algorithms.is_empty() {
+            return Ok(None);
+        }
+        self.signing_algorithms
+            .iter()
+            .map(|name| {
+                ASYMMETRIC_ALGORITHMS
+                    .iter()
+                    .copied()
+                    .find(|alg| alg.name() == name.trim())
+                    .ok_or_else(|| {
+                        let supported: Vec<&str> =
+                            ASYMMETRIC_ALGORITHMS.iter().map(|a| a.name()).collect();
+                        anyhow::anyhow!(
+                            "auth.oauth.signing_algorithms '{}' is not supported; use any of {}",
+                            name.trim(),
+                            supported.join(", ")
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
 }
 
 impl McpConfig {
@@ -734,6 +764,37 @@ mod tests {
             msg,
             "auth.oauth.token_endpoint_auth_method 'private_key_jwt' is not supported; \
              use client_secret_basic or client_secret_post"
+        );
+    }
+
+    #[test]
+    fn signing_algorithms_parse_and_default_to_unset() {
+        let unset: Config = toml::from_str("[auth.oauth]\n").unwrap();
+        assert_eq!(unset.auth.oauth.signing_algorithms().unwrap(), None);
+
+        let pinned: Config = toml::from_str(
+            "[auth.oauth]\nsigning_algorithms = [\"RS256\", \"PS256\", \"ES384\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            pinned.auth.oauth.signing_algorithms().unwrap(),
+            Some(vec![
+                SigningAlgorithm::Rs256,
+                SigningAlgorithm::Ps256,
+                SigningAlgorithm::Es384
+            ])
+        );
+    }
+
+    #[test]
+    fn signing_algorithms_reject_unknown_names() {
+        let mut cfg = loopback_oauth_enabled();
+        cfg.auth.oauth.signing_algorithms = vec!["RS256".to_string(), "HS256".to_string()];
+        let msg = format!("{:#}", cfg.validate().expect_err("must be rejected"));
+        assert_eq!(
+            msg,
+            "auth.oauth.signing_algorithms 'HS256' is not supported; use any of \
+             RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA"
         );
     }
 

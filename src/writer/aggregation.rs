@@ -101,6 +101,7 @@ pub(super) async fn flush_aggregation_inner(
                     environment: delta.environments.iter().next().cloned(),
                     environments: delta.environments.iter().cloned().collect(),
                     event_id: String::new(),
+                    message_id: crate::notify::new_message_id(),
                     digest: None,
                 });
             }
@@ -114,6 +115,7 @@ pub(super) async fn flush_aggregation_inner(
                     environment: delta.environments.iter().next().cloned(),
                     environments: delta.environments.iter().cloned().collect(),
                     event_id: String::new(),
+                    message_id: crate::notify::new_message_id(),
                     digest: None,
                 });
             }

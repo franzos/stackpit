@@ -407,6 +407,7 @@ async fn queue_digest_previews(
             environment: None,
             environments: Vec::new(),
             event_id: String::new(),
+            message_id: crate::notify::new_message_id(),
             digest: Some(crate::notify::DigestPayload {
                 period_start,
                 period_end,

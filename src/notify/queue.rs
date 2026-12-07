@@ -460,6 +460,7 @@ mod tests {
             environment: None,
             environments: Vec::new(),
             event_id: "e1".into(),
+            message_id: crate::notify::new_message_id(),
             digest: None,
         }
     }
@@ -539,7 +540,8 @@ mod tests {
         }
 
         let id = integration(&ctx, "hooks", &format!("http://{addr}/hook")).await;
-        let payload = serde_json::to_string(&event()).unwrap();
+        let queued = event();
+        let payload = serde_json::to_string(&queued).unwrap();
         q::enqueue(
             &ctx.pool,
             5,
@@ -600,6 +602,11 @@ mod tests {
         assert_eq!(attempted, 1);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(seen.lock().contains("POST /hook"));
+        assert!(
+            seen.lock()
+                .contains(&format!("webhook-id: {}", queued.message_id)),
+            "the retry reuses the id the first attempt was sent with"
+        );
         assert!(
             q::list_for_org(&ctx.pool, 5, 50).await.unwrap().is_empty(),
             "a delivered item leaves the queue"

@@ -42,6 +42,13 @@ pub struct NotificationEvent {
     pub event_id: String,
     #[serde(default)]
     pub digest: Option<DigestPayload>,
+    /// Standard Webhooks `webhook-id`; persisted with the queued payload so every retry reuses it.
+    #[serde(default = "new_message_id")]
+    pub message_id: String,
+}
+
+pub fn new_message_id() -> String {
+    format!("msg_{}", uuid::Uuid::new_v4().simple())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,6 +484,7 @@ mod tests {
             environment: Some("production".into()),
             environments: vec!["production".into(), "staging".into()],
             event_id: "abc".into(),
+            message_id: new_message_id(),
             digest: Some(DigestPayload {
                 period_start: 1,
                 period_end: 2,
@@ -505,6 +513,10 @@ mod tests {
         let back: NotificationEvent = serde_json::from_str(&json).expect("deserialises");
 
         assert_eq!(back.project_id, 42);
+        assert_eq!(
+            back.message_id, event.message_id,
+            "a queued retry keeps its webhook-id"
+        );
         assert_eq!(back.environments, event.environments);
         assert_eq!(back.trigger.as_str(), "threshold_exceeded");
         assert_eq!(back.trigger.display_label(), event.trigger.display_label());
@@ -529,6 +541,7 @@ mod tests {
         assert_eq!(event.title, None);
         assert!(event.environments.is_empty());
         assert!(event.digest.is_none());
+        assert!(event.message_id.starts_with("msg_"));
 
         let digest_json = r#"{
             "period_start": 1,

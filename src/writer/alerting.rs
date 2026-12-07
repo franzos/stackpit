@@ -303,6 +303,7 @@ pub(super) async fn check_threshold_alerts(
                 environment: c.environments.first().cloned(),
                 environments: c.environments.clone(),
                 event_id: String::new(),
+                message_id: crate::notify::new_message_id(),
                 digest: None,
             });
         }

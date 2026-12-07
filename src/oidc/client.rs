@@ -117,14 +117,16 @@ impl OidcClient {
             .build()
             .context("building OAuth HTTP client")?;
 
-        let discovery_config = DiscoveryConfig {
-            token_endpoint_auth_method: cfg
-                .token_endpoint_auth_method
-                .as_deref()
-                .map(ClientAuthMethod::parse)
-                .transpose()
-                .context("auth.oauth.token_endpoint_auth_method")?,
-        };
+        let mut discovery_config = DiscoveryConfig::default();
+        discovery_config.token_endpoint_auth_method = cfg
+            .token_endpoint_auth_method
+            .as_deref()
+            .map(ClientAuthMethod::parse)
+            .transpose()
+            .context("auth.oauth.token_endpoint_auth_method")?;
+        discovery_config.signing_algorithms = cfg.signing_algorithms()?;
+        // Config validation already limits http issuers to loopback and its container alias.
+        discovery_config.allow_insecure_http = issuer.starts_with("http://");
         let handle = DiscoveryHandle::connect(
             http.clone(),
             issuer,
@@ -502,10 +504,9 @@ impl OidcClient {
 
 /// JWKS cache tuning: the configured TTL, the crate's defaults otherwise.
 pub fn jwks_cache_config(ttl_secs: u64) -> JwksCacheConfig {
-    JwksCacheConfig {
-        ttl: Duration::from_secs(ttl_secs),
-        ..JwksCacheConfig::default()
-    }
+    let mut config = JwksCacheConfig::default();
+    config.ttl = Duration::from_secs(ttl_secs);
+    config
 }
 
 /// Outcome of a successful refresh-token exchange.
@@ -753,6 +754,33 @@ mod tests {
         assert_eq!(
             client.introspection_endpoint().as_deref(),
             Some(introspect.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_signing_algorithms_narrow_discovery_across_refreshes() {
+        let mut idp = FakeIdp::start(
+            &[SigningAlgorithm::Rs256, SigningAlgorithm::Es256],
+            &jwks(&[rsa_key()]),
+            json!({}),
+        )
+        .await;
+        let mut cfg = oauth_config(&idp.issuer());
+        cfg.signing_algorithms = vec!["ES256".to_string(), "PS256".to_string()];
+        let client = OidcClient::discover(&cfg, 60).await.unwrap();
+        assert_eq!(
+            client.discovery().signing_algorithms,
+            vec![SigningAlgorithm::Es256]
+        );
+
+        idp.set_discovery(json!({
+            "id_token_signing_alg_values_supported": ["RS256", "PS256", "ES256"],
+        }))
+        .await;
+        client.discovery_handle().refresh().await.unwrap();
+        assert_eq!(
+            client.discovery().signing_algorithms,
+            vec![SigningAlgorithm::Ps256, SigningAlgorithm::Es256]
         );
     }
 

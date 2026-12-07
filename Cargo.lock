@@ -2622,9 +2622,9 @@ dependencies = [
 
 [[package]]
 name = "oidc-relying-party"
-version = "0.3.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7276028ac3180ca5483ec65019aec7a792d9b691b7b225288a4c3958ce390b9"
+checksum = "f7ad652c67648292e686a45436603b4d732fd0b23d4321e5724cc85800f96e4b"
 dependencies = [
  "base64 0.22.1",
  "jsonwebtoken",
@@ -4000,6 +4000,7 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4009,6 +4010,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4193,6 +4195,7 @@ dependencies = [
  "polymail",
  "reqwest 0.12.28",
  "rmcp",
+ "rustls",
  "secrecy",
  "serde",
  "serde_json",
@@ -4345,7 +4348,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

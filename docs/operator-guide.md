@@ -33,7 +33,7 @@ ingest_bind = "0.0.0.0:3001"     # SDK ingestion listener
 external_url = ""                 # public URL of the admin/UI surface (optional; used for OIDC + cookie Secure heuristics)
 external_ingest_url = ""          # public URL of the ingest surface; falls back to external_url, then http://{ingest_bind}.
                                   # Set this when ingest lives on a different host or port than admin.
-admin_token = ""                  # shared bearer token for admin auth (min 16 chars)
+admin_token = ""                  # shared bearer token for admin auth (min 32 chars)
 force_secure_cookies = false      # set true behind a TLS-terminating proxy on a non-loopback bind
 trusted_proxies = []              # reverse proxy IPs/CIDRs allowed to set X-Forwarded-For / X-Real-IP
                                   # (e.g. ["172.17.0.0/16"]); loopback proxies are always trusted
@@ -43,7 +43,7 @@ max_body_size = 10485760          # max decompressed body in bytes (default 10MB
 
 [storage]
 path = "stackpit.db"              # SQLite database path
-database_url = ""                 # full URL, e.g. "postgres://user:pass@host/stackpit" (overrides path)
+database_url = ""                 # full URL, e.g. "postgres://user:pass@host/stackpit?sslmode=verify-full" (overrides path)
 retention_days = 90               # delete data older than this many days (0 = keep forever); fallback for [storage.retention]
 ingest_writers = 1                # concurrent ingest writer tasks (PostgreSQL only; SQLite always uses 1)
 ingest_batch_size = 2000          # max events per ingest write transaction (see Ingestion tuning)
@@ -108,6 +108,13 @@ SQLite is the default, but you can point stackpit at a PostgreSQL database inste
 ```toml
 [storage]
 database_url = "postgres://user:pass@localhost/stackpit"
+```
+
+For a database on another host, add `sslmode=verify-full` so the connection uses TLS and checks the server certificate and hostname against the bundled Mozilla roots; add `sslrootcert=/path/to/ca.pem` for a private CA. Without `sslmode` the connection uses TLS only when the server offers it, without verifying the certificate:
+
+```toml
+[storage]
+database_url = "postgres://user:pass@db.example.com/stackpit?sslmode=verify-full"
 ```
 
 When `database_url` is set it takes precedence over `path`. Migrations run automatically on startup for both backends, except the few that rewrite large tables: when one of those is pending and the database holds events, startup fails with an error naming `stackpit migrate`. Stop the server, run `stackpit migrate` (it applies every pending migration with progress output, then runs `VACUUM` and `ANALYZE` on SQLite or `ANALYZE` on Postgres), and start the server again.
@@ -182,7 +189,7 @@ Set `admin_token` in `[server]` (`stackpit init` does this for you):
 
 ```toml
 [server]
-admin_token = "..."   # 64-char hex string (32 bytes) from `openssl rand -hex 32`, min 16 chars
+admin_token = "..."   # 64-char hex string (32 bytes) from `openssl rand -hex 32`, min 32 chars
 ```
 
 Requests need either `Authorization: Bearer <token>` or a `stackpit_token` cookie (set via `/web/login`). The cookie holds a random per-login session handle (24h expiry, revoked on logout), never the token itself.
@@ -233,7 +240,14 @@ redirect_uri  = "https://stackpit.example.com/web/auth/callback"
 
 `scopes` defaults to `openid email profile`. Add `offline_access` for refresh tokens where the IdP supports it (Hydra and Forseti do; Google and Entra don't). Against Keycloak, leave it out: when stackpit is the only client in a sign-in that asks for it, Keycloak keeps just an offline session, which ends its single sign-on and makes logout at Keycloak fail.
 
-ID and logout tokens are accepted when signed with RS256, PS256, ES256 or EdDSA and the IdP's discovery document lists that algorithm. A token without `kid` works when the IdP's JWKS holds exactly one key for its algorithm. An ID token addressed to more than stackpit is refused unless each extra audience is listed in `trusted_audiences` and `azp` names stackpit's client.
+ID and logout tokens are accepted when signed with RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384 or EdDSA and the IdP's discovery document lists that algorithm. RSA keys below 2048 bits are refused. To narrow that set, list the algorithms under `[auth.oauth]`; it applies to ID tokens, logout tokens and MCP access tokens, an unknown name refuses startup, and when none of the listed algorithms is one the IdP advertises, discovery fails:
+
+```toml
+[auth.oauth]
+signing_algorithms = ["RS256", "PS256", "ES384"]
+```
+
+A token without `kid` works when the IdP's JWKS holds exactly one key for its algorithm. An ID token addressed to more than stackpit is refused unless each extra audience is listed in `trusted_audiences` and `azp` names stackpit's client.
 
 **Sessions.** At sign-in stackpit validates the ID token and keeps the IdP's tokens server-side; the browser gets an opaque cookie pointing at that row, and the row is the session. Access tokens are never checked per request, so any IdP works, whatever it issues as an access token (opaque, JWT, a token for another audience). The session ends when the refresh token is rejected, the IdP sends back-channel logout, the user signs out, `session_max_ttl_secs` (default 30 days) passes since login, or `session_idle_ttl_secs` (default 7 days) passes since the last request. The absolute limit counts from login and a token refresh does not extend it; the idle limit counts from the last request; `0` disables either. Without `offline_access` there's no refresh, and the session ends when the access token expires.
 

@@ -14,8 +14,11 @@ const REFRESH_TOKEN_MAX_TTL_CAP_SECS: u64 = 90 * 24 * 3600;
 /// rotations linger past the next IdP rotation.
 const BEARER_CACHE_MAX_TTL_CAP_SECS: u64 = 300;
 
-/// Minimum length of `admin_token` and `STACKPIT_METRICS_TOKEN`.
+/// Minimum length of `STACKPIT_METRICS_TOKEN`.
 pub const MIN_SECRET_LEN: usize = 16;
+
+/// Minimum length of `admin_token`: it is also the login secret and the CSRF HMAC key.
+pub const MIN_ADMIN_TOKEN_LEN: usize = 32;
 
 impl Config {
     /// Catches misconfigurations early; call right after loading.
@@ -97,9 +100,10 @@ impl Config {
                     "server.admin_token is set but empty — either remove it or set a real token"
                 );
             }
-            if trimmed.len() < MIN_SECRET_LEN {
+            if trimmed.len() < MIN_ADMIN_TOKEN_LEN {
                 anyhow::bail!(
-                    "server.admin_token is too short ({} chars) — use at least {MIN_SECRET_LEN} characters",
+                    "server.admin_token is too short ({} chars) — use at least \
+                     {MIN_ADMIN_TOKEN_LEN} characters; generate one with `openssl rand -hex 32`",
                     trimmed.len()
                 );
             }
@@ -246,6 +250,8 @@ impl Config {
             }
         }
 
+        oauth.signing_algorithms()?;
+
         if oauth.is_enabled() && oauth.refresh_token_max_ttl_secs == 0 {
             anyhow::bail!(
                 "auth.oauth.refresh_token_max_ttl_secs is 0, which would purge every stored \
@@ -362,6 +368,26 @@ mod tests {
             retention,
             ..StorageConfig::default()
         }
+    }
+
+    fn with_admin_token(token: &str) -> Config {
+        let mut cfg = Config::default();
+        cfg.server.ingest_bind = "127.0.0.1:3001".into();
+        cfg.server.admin_token = Some(secrecy::SecretString::from(token.to_owned()));
+        cfg
+    }
+
+    #[test]
+    fn admin_token_needs_32_characters() {
+        let err = with_admin_token(&"a".repeat(31))
+            .validate()
+            .expect_err("31 characters is too short");
+        let msg = err.to_string();
+        assert!(msg.contains("at least 32 characters"), "{msg}");
+        assert!(msg.contains("openssl rand -hex 32"), "{msg}");
+        with_admin_token(&"a".repeat(32))
+            .validate()
+            .expect("32 characters is enough");
     }
 
     #[test]

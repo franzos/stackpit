@@ -88,6 +88,11 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Before any TLS client is built; reqwest 0.12 falls back to ring otherwise.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("a rustls crypto provider is already installed"))?;
+
     let cli = Cli::parse();
 
     let config_path = cli

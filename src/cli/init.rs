@@ -61,6 +61,9 @@ rate_limit = 300
 # # scopes                    = ["openid", "email", "profile"]  # the default. Add "offline_access"
 #                                       # for refresh tokens, "orgs" behind Forseti.
 # # trusted_audiences         = []                 # extra ID-token `aud` values to accept
+# # signing_algorithms        = ["RS256", "PS256", "ES384"]  # JWT algorithms accepted on ID,
+#                                       # logout and MCP tokens; narrows what discovery lists.
+#                                       # Unset = every supported algorithm the IdP advertises.
 # # web_audience              = "stackpit-web"     # Hydra/Forseti only: sent as `audience=`
 # # organization_id           = "acme"             # Forseti only: org to sign in to
 # # access_token_max_ttl_secs = 86400   # ceiling for back-channel revocation TTL
@@ -169,6 +172,14 @@ mod tests {
         );
 
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn generated_config_passes_validation() {
+        let contents = CONFIG_TEMPLATE.replace("__ADMIN_TOKEN__", &generate_admin_token());
+        let cfg: crate::config::Config = toml::from_str(&contents).expect("template parses");
+        cfg.validate()
+            .expect("the generated admin token meets the minimum");
     }
 
     #[test]

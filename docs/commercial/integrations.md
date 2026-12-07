@@ -36,6 +36,20 @@ Alert routing, digests, and threshold rules work the same for every kind; the li
 
 Filing a tracker issue is a per-issue action rather than a notification channel: open an issue and use the tracker button, or ask the MCP `create_tracker_issue` tool. Either way the tracker is authenticated with the integration's own stored token - no credential you presented to Stackpit is ever forwarded.
 
+## Verifying webhooks
+
+Webhook deliveries follow the [Standard Webhooks](https://www.standardwebhooks.com/) symmetric (`v1`) scheme, so its libraries can verify them. Every delivery carries:
+
+- `webhook-id`: `msg_` plus 32 hex characters, one per notification. Retries of the same notification, in-process or from the delivery queue, send the same id, so use it to drop duplicates.
+- `webhook-timestamp`: Unix seconds when this attempt was sent. A retry carries a new timestamp.
+- `webhook-signature`: `v1,` followed by the standard base64 (with padding) of HMAC-SHA256 over `{webhook-id}.{webhook-timestamp}.{body}`, using the raw request body. Only sent when the integration has a secret.
+
+The HMAC key depends on the secret you configured. A secret that starts with `whsec_` is base64: the key is the decoded bytes after the prefix, and the Standard Webhooks libraries take the secret string as is. Any other secret is used as its raw UTF-8 bytes, so hand the libraries the bytes instead - `Webhook(secret.encode())` in Python, `new Webhook(secret, { format: "raw" })` in JavaScript, `Webhook::from_bytes(secret.into())` in Rust. A `whsec_` secret that isn't valid base64 makes the delivery fail rather than go out unsigned.
+
+To verify by hand, recompute the signature over the body bytes exactly as received, compare it in constant time against each space-separated entry in `webhook-signature`, and reject the request when `webhook-timestamp` is more than 5 minutes away from your clock (the tolerance the Standard Webhooks libraries use). Without the timestamp check a captured delivery can be replayed.
+
+Stackpit also sends `X-Stackpit-Signature`: the hex HMAC-SHA256 of the body alone, keyed with the secret string as is. It binds no timestamp or id, so it doesn't stop replays; prefer `webhook-signature`.
+
 ## What happens when a license lapses
 
 The gate distinguishes configuring an integration from delivering through one, because breaking a production alerting path on the day a renewal is forgotten is worse than the revenue it protects.

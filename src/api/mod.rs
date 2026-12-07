@@ -133,8 +133,8 @@ pub async fn validate_api_key(
 
     // Equalizes only the in-process compare across hit/miss/error so the error
     // arm doesn't present a third timing profile. Does NOT mask the DB lookup,
-    // which dominates and isn't constant-time; keys are 256-bit `sk_` randoms,
-    // so a compare-timing oracle isn't practically exploitable regardless.
+    // which dominates and isn't constant-time; keys are `spk_` plus 128 random
+    // bits, so a compare-timing oracle isn't practically exploitable regardless.
     let dummy = Sha256::digest(b"stackpit-dummy-api-key-for-timing");
     let hash_slice: &[u8] = hash_bytes.as_ref();
     let dummy_slice: &[u8] = dummy.as_ref();

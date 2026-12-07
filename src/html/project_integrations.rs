@@ -367,6 +367,7 @@ pub async fn test(
         environment: Some("test".to_string()),
         environments: vec!["test".to_string()],
         event_id: "test-event-id".to_string(),
+        message_id: crate::notify::new_message_id(),
         digest: None,
     };
 

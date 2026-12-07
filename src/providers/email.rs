@@ -474,6 +474,7 @@ mod tests {
             environment: Some("test".into()),
             environments: vec!["test".into()],
             event_id: "smtp-live-event".into(),
+            message_id: crate::notify::new_message_id(),
             digest: None,
         };
         super::send(

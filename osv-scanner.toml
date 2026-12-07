@@ -2,7 +2,7 @@
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2023-0071"
-reason = "rsa via openidconnect: Marvin attack targets RSA decryption; Stackpit only verifies RS256 signatures with public keys"
+reason = "rsa via openidconnect and jsonwebtoken: Marvin attack targets RSA decryption; Stackpit only verifies RS256/384/512 and PS256/384/512 signatures with public keys"
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0387"

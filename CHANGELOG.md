@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.21] - 2026-12-07
+
+### Added
+- PostgreSQL connections support TLS (`sslmode=require`, `verify-full`)
+- `auth.oauth.signing_algorithms` narrows the accepted JWT signing algorithms
+- ES384, RS384, RS512, PS384 and PS512 for OIDC tokens
+- Webhooks send Standard Webhooks headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`)
+
+### Changed
+- `server.admin_token` must be at least 32 characters
+- Outbound TLS prefers post-quantum key exchange (X25519MLKEM768)
+- RSA keys below 2048 bits are refused for OIDC tokens
+
 ## [0.4.20] - 2026-12-06
 
 ### Changed

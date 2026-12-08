@@ -96,6 +96,7 @@ const CATALOGUE: &[(&str, FlashKind)] = &[
     ("license-empty", FlashKind::Error),
     ("license-bad-signature", FlashKind::Error),
     ("license-wrong-product", FlashKind::Error),
+    ("license-unsupported-format", FlashKind::Error),
     ("license-unreadable", FlashKind::Error),
 ];
 
@@ -138,6 +139,7 @@ pub(crate) const LICENSE_CLEAR_FAILED: &str = "license-clear-failed";
 pub(crate) const LICENSE_EMPTY: &str = "license-empty";
 pub(crate) const LICENSE_BAD_SIGNATURE: &str = "license-bad-signature";
 pub(crate) const LICENSE_WRONG_PRODUCT: &str = "license-wrong-product";
+pub(crate) const LICENSE_UNSUPPORTED_FORMAT: &str = "license-unsupported-format";
 pub(crate) const LICENSE_UNREADABLE: &str = "license-unreadable";
 
 fn kind_of(token: &str) -> Option<FlashKind> {

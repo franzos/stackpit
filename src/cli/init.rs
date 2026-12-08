@@ -63,7 +63,9 @@ rate_limit = 300
 # # trusted_audiences         = []                 # extra ID-token `aud` values to accept
 # # signing_algorithms        = ["RS256", "PS256", "ES384"]  # JWT algorithms accepted on ID,
 #                                       # logout and MCP tokens; narrows what discovery lists.
-#                                       # Unset = every supported algorithm the IdP advertises.
+#                                       # Unset = RS256, RS384, RS512, PS256, PS384, PS512 and
+#                                       # ES384, where the IdP advertises them. ES256 and EdDSA
+#                                       # are accepted only when listed here.
 # # web_audience              = "stackpit-web"     # Hydra/Forseti only: sent as `audience=`
 # # organization_id           = "acme"             # Forseti only: org to sign in to
 # # access_token_max_ttl_secs = 86400   # ceiling for back-channel revocation TTL

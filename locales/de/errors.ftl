@@ -119,5 +119,6 @@ flash-license-clear-failed = Die Lizenz konnte nicht entfernt werden. Sieh ins S
 flash-license-empty = Füge deinen Lizenzschlüssel ein, um zu aktivieren.
 flash-license-bad-signature = Diese Lizenz gilt nicht für diese Installation. Prüfe, ob du den richtigen Schlüssel eingefügt hast.
 flash-license-wrong-product = Diese Lizenz ist nicht für Stackpit.
+flash-license-unsupported-format = Dieser Lizenzschlüssel hat ein älteres Format, das diese Stackpit-Version nicht mehr annimmt. Fordere einen neuen Lizenzschlüssel an.
 flash-license-unreadable = Diese Lizenz konnte nicht gelesen werden. Bitte prüfe sie und versuch es erneut.
 flash-email-not-configured = E-Mail ist nicht konfiguriert. Füge der Serverkonfiguration einen [email]-Abschnitt mit einem Anbieter hinzu.

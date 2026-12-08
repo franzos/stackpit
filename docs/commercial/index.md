@@ -15,14 +15,14 @@ That's the whole list. Don't plan around anything else, there is nothing else sh
 
 ## How licensing works
 
-Licensing is **offline**. Stackpit never calls out to validate a license; verification runs entirely against a public key baked in at build time (`src/commercial/pubkey.bin`). There's no license server and no outbound call at runtime, which matters if you self-host in a network that can't (or won't) reach the internet.
+Licensing is **offline**. Stackpit never calls out to validate a license; verification runs entirely against two public keys baked in at build time (`src/commercial/pubkey.der` for licenses issued by hand, `src/commercial/web-pubkey.der` for licenses sold through the shop). There's no license server and no outbound call at runtime, which matters if you self-host in a network that can't (or won't) reach the internet.
 
-A license is a small Ed25519-signed blob. You activate it by pasting it at **`/web/admin/license`**. Stackpit verifies the signature itself, reads the customer name, contact email, license id, expiry, and the list of enabled features, then stores the result in the database. Each feature is unlocked independently.
+A license is a base64 blob of about 4.8 KB, signed with ML-DSA-65 and Ed25519 together (both signatures must verify). You activate it by pasting it at **`/web/admin/license`**. A license in the older Ed25519-only format is refused with a message asking for a new license key; one already stored from an earlier release stops verifying at startup, and Stackpit keeps running unlicensed until a new key is activated. Stackpit verifies the signature itself, reads the customer name, contact email, license id, expiry, and the list of enabled features, then stores the result in the database. Each feature is unlocked independently.
 
 - **No phone-home.** Verification is local; nothing about a license is ever sent over the network.
 - **No host binding.** There's no machine fingerprint or activation server tying a license to a specific box.
 - **No seat counting.** Stackpit doesn't count seats. (A `max_orgs` cap exists in the license shape for future use, but nothing enforces it today.)
-- **The deterrent is the signed watermark, not DRM.** The customer name, contact email, and license id live inside the signed claims, surfaced on the `/web/admin/license` page and in the boot logs. Because they're inside the Ed25519 signature, they can't be edited without invalidating the blob: a leaked key advertises exactly who leaked it. That's a tripwire and a contractual deterrent, not a technical lock.
+- **The deterrent is the signed watermark, not DRM.** The customer name, contact email, and license id live inside the signed claims, surfaced on the `/web/admin/license` page and in the boot logs. Because they're inside the signature, they can't be edited without invalidating the blob: a leaked key advertises exactly who leaked it. That's a tripwire and a contractual deterrent, not a technical lock.
 
 ### Active, grace, and locked
 

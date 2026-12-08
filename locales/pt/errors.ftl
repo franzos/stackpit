@@ -118,4 +118,5 @@ flash-license-clear-failed = Não foi possível remover a licença. Vê o regist
 flash-license-empty = Cola a tua chave de licença para ativar.
 flash-license-bad-signature = Esta licença não é válida para esta instalação. Confirma que colaste a chave certa.
 flash-license-wrong-product = Esta licença não é para o Stackpit.
+flash-license-unsupported-format = Esta chave de licença usa um formato antigo que esta versão do Stackpit já não aceita. Pede uma nova chave de licença.
 flash-license-unreadable = Não foi possível ler essa licença. Verifica-a e tenta de novo.

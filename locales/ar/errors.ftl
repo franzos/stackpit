@@ -120,4 +120,5 @@ flash-license-clear-failed = تعذّرت إزالة الترخيص. راجع س
 flash-license-empty = الصق مفتاح الترخيص للتفعيل.
 flash-license-bad-signature = هذا الترخيص غير صالح لهذا التثبيت. تأكّد من لصق المفتاح الصحيح.
 flash-license-wrong-product = هذا الترخيص ليس لـ Stackpit.
+flash-license-unsupported-format = يستخدم مفتاح الترخيص هذا تنسيقًا قديمًا لم يعد هذا الإصدار من Stackpit يقبله. اطلب مفتاح ترخيص جديدًا.
 flash-license-unreadable = تعذّرت قراءة هذا الترخيص. راجعه وحاول مرة أخرى.

@@ -465,8 +465,11 @@ pub async fn run(config: Config, ingest_only: bool) -> Result<()> {
     )?;
 
     let grace_days = crate::commercial::GRACE_DAYS;
-    let initial_license = crate::commercial::store::load(&pool, grace_days).await;
-    let license = crate::commercial::LicenseHandle::new(initial_license, grace_days);
+    let license = crate::commercial::LicenseHandle::new(
+        crate::commercial::LicenseStatus::Unlicensed,
+        grace_days,
+    );
+    license.swap(crate::commercial::store::load(&pool, license.verifier(), grace_days).await);
     crate::commercial::spawn_reclassify(license.clone(), bg_cancel.child_token());
 
     let notify_runtime = crate::notify::NotifyRuntime::new();

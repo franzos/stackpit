@@ -121,4 +121,5 @@ flash-license-clear-failed = นำสัญญาอนุญาตออกไ
 flash-license-empty = วางคีย์สัญญาอนุญาตเพื่อเปิดใช้งาน
 flash-license-bad-signature = สัญญาอนุญาตนี้ใช้กับการติดตั้งนี้ไม่ได้ ตรวจสอบว่าวางคีย์ถูกต้อง
 flash-license-wrong-product = สัญญาอนุญาตนี้ไม่ใช่ของ Stackpit
+flash-license-unsupported-format = คีย์สัญญาอนุญาตนี้ใช้รูปแบบเก่าที่ Stackpit เวอร์ชันนี้ไม่รับแล้ว ขอคีย์สัญญาอนุญาตใหม่
 flash-license-unreadable = อ่านสัญญาอนุญาตนี้ไม่ได้ ตรวจสอบแล้วลองใหม่

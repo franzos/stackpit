@@ -120,4 +120,5 @@ flash-license-clear-failed = La licence n'a pas pu être retirée. Consulte le j
 flash-license-empty = Colle ta clé de licence pour l'activer.
 flash-license-bad-signature = Cette licence n'est pas valable pour cette installation. Vérifie que tu as collé la bonne clé.
 flash-license-wrong-product = Cette licence n'est pas pour Stackpit.
+flash-license-unsupported-format = Cette clé de licence utilise un ancien format que cette version de Stackpit n'accepte plus. Demande une nouvelle clé de licence.
 flash-license-unreadable = Impossible de lire cette licence. Vérifie-la et réessaie.

@@ -291,7 +291,7 @@ pub struct OAuthConfig {
     /// discovery (prefers client_secret_basic). Accepts `client_secret_basic`
     /// (alias `basic`) or `client_secret_post` (alias `post`).
     pub token_endpoint_auth_method: Option<String>,
-    /// JWA names accepted on ID, logout and MCP tokens. Empty = all the IdP lists.
+    /// JWA names accepted on ID, logout and MCP tokens. Empty = the IdP's list minus ES256 and EdDSA.
     #[serde(default)]
     pub signing_algorithms: Vec<String>,
     /// Absolute browser-session lifetime (seconds), counted from login. A

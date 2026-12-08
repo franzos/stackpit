@@ -118,4 +118,5 @@ flash-license-clear-failed = Не удалось удалить лицензию
 flash-license-empty = Вставьте лицензионный ключ, чтобы активировать.
 flash-license-bad-signature = Эта лицензия не подходит для этой установки. Проверьте, что вставили нужный ключ.
 flash-license-wrong-product = Эта лицензия не для Stackpit.
+flash-license-unsupported-format = Этот лицензионный ключ в старом формате, который эта версия Stackpit больше не принимает. Запросите новый лицензионный ключ.
 flash-license-unreadable = Не удалось прочитать эту лицензию. Проверьте её и попробуйте снова.

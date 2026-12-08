@@ -4,18 +4,19 @@
 //! placeholder portability.
 
 use chrono::Utc;
+use signetlib::Verifier;
 
 use crate::commercial::license::{classify, License, LicenseStatus};
 use crate::commercial::verify;
 use crate::db::{sql, DbPool};
 
 /// Read + verify the persisted license at boot. Empty table -> Unlicensed.
-/// A previously-accepted blob that no longer verifies (e.g. key rotated)
-/// logs a warning and falls back to Unlicensed so the app still boots.
-pub async fn load(pool: &DbPool, grace_days: i64) -> LicenseStatus {
+/// A previously-accepted blob that no longer verifies (e.g. key rotated, or a
+/// v1 blob) logs a warning and falls back to Unlicensed so the app still boots.
+pub async fn load(pool: &DbPool, verifier: &Verifier, grace_days: i64) -> LicenseStatus {
     let status = match read_blob(pool).await {
         Ok(None) => LicenseStatus::Unlicensed,
-        Ok(Some(blob)) => match verify::decode_and_verify(&blob) {
+        Ok(Some(blob)) => match verify::decode_and_verify(verifier, &blob) {
             Ok(license) => classify(license, grace_days, Utc::now()),
             Err(e) => {
                 tracing::warn!(error = %e, "license: persisted blob no longer verifies; operator must re-activate");
@@ -172,5 +173,25 @@ mod tests {
             .await
             .unwrap();
         assert!(none.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stored_v1_license_boots_unlicensed() {
+        use crate::commercial::verify::test_issuer::V1_BLOB;
+        let pool = crate::db::open_test_pool().await;
+        let lic = License {
+            license_id: "v1".into(),
+            customer: "Stackpit Test".into(),
+            email: "test@stackpit.test".into(),
+            issued_at: Utc::now(),
+            expires_at: None,
+            features: Vec::new(),
+            max_orgs: None,
+            tier: "business".into(),
+            product: "stackpit".into(),
+        };
+        save(&pool, V1_BLOB, &lic).await.unwrap();
+        let status = load(&pool, &verify::embedded_verifier(), 30).await;
+        assert!(matches!(status, LicenseStatus::Unlicensed));
     }
 }

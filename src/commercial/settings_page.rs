@@ -73,7 +73,7 @@ async fn activate(
     if let Err(r) = require_superuser(&active) {
         return r;
     }
-    let outcome = match verify::decode_and_verify(&form.blob) {
+    let outcome = match verify::decode_and_verify(state.license.verifier(), &form.blob) {
         Ok(license) => {
             let next = classify(
                 license.clone(),
@@ -240,6 +240,62 @@ mod tests {
             "license_unlicensed_en",
             crate::html::redact_versions(tpl.render().unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn a_full_size_license_activates_through_the_settings_form() {
+        use crate::commercial::verify::test_issuer::TestIssuer;
+        use crate::commercial::{LicenseHandle, GRACE_DAYS};
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use sqlx::Row;
+        use tower::ServiceExt;
+
+        let issuer = TestIssuer::new();
+        let blob = issuer.issue(
+            "stackpit",
+            "business",
+            None,
+            &["observability", "integrations"],
+        );
+        assert!(blob.len() > 4_500, "v2 blob is only {} chars", blob.len());
+
+        let pool = crate::db::open_test_pool().await;
+        let (mut state, _chans) = AppState::for_test(pool.clone());
+        state.license = LicenseHandle::new(LicenseStatus::Unlicensed, GRACE_DAYS)
+            .with_verifier(issuer.verifier());
+        let app = router()
+            .layer(axum::Extension(ActiveOrg::bare(1, None)))
+            .with_state(state.clone());
+
+        let form = serde_urlencoded::to_string([("blob", blob.as_str()), ("csrf_token", "t")])
+            .expect("form encodes");
+        let resp = app
+            .oneshot(
+                Request::post("/web/admin/license/activate")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers().get(header::LOCATION).unwrap(),
+            "/web/admin/license?flash=license-activated"
+        );
+        assert!(matches!(*state.license.status(), LicenseStatus::Active(_)));
+
+        let stored: String = sqlx::query(crate::db::sql!(
+            "SELECT blob FROM stackpit_license WHERE id = 1"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get("blob");
+        assert_eq!(stored, blob, "the blob must be stored whole");
+        let reloaded = store::load(&pool, &issuer.verifier(), GRACE_DAYS).await;
+        assert!(matches!(reloaded, LicenseStatus::Active(_)));
     }
 
     #[test]

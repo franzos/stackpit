@@ -77,7 +77,7 @@ Stackpit's core is free and MIT-licensed: ingestion, grouping, the web UI and JS
 
 Alerting itself is never gated: an unlicensed install still sends email for new issues, regressions, thresholds, and digests. What a license adds is delivery into Slack and webhooks, and filing issues into a tracker.
 
-Licensing is offline (no phone-home, no host binding, no seat counting) and verified against a public key baked into the binary. Activate a license by pasting the blob at `/web/admin/license`; see [`docs/commercial/index.md`](docs/commercial/index.md) for how it works and the reasoning behind the MIT-core / commercial-gate split.
+Licensing is offline (no phone-home, no host binding, no seat counting) and verified against public keys baked into the binary. Activate a license by pasting the blob at `/web/admin/license`; see [`docs/commercial/index.md`](docs/commercial/index.md) for how it works and the reasoning behind the MIT-core / commercial-gate split.
 
 ## Stackpit vs Sentry
 

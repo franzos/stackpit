@@ -137,6 +137,7 @@ impl OidcClient {
             },
         )
         .await
+        .map_err(name_the_opt_in)
         .with_context(|| format!("OIDC discovery failed for '{issuer}'"))?;
         let discovery = handle.current();
 
@@ -637,6 +638,26 @@ fn parse_orgs_claim(
     }
 }
 
+/// Points the operator at `[auth.oauth] signing_algorithms` when the IdP offers only
+/// algorithms that need an explicit opt-in; the library error names its own field.
+fn name_the_opt_in(e: oidc_relying_party::Error) -> anyhow::Error {
+    let needs_opt_in = matches!(
+        &e,
+        oidc_relying_party::Error::Discovery(msg)
+            if msg.contains("DiscoveryConfig::signing_algorithms")
+    );
+    let e = anyhow::Error::new(e);
+    if needs_opt_in {
+        e.context(
+            "the IdP signs ID tokens only with ES256 or EdDSA, which stackpit accepts only \
+             when listed in [auth.oauth] signing_algorithms, e.g. \
+             signing_algorithms = [\"ES256\", \"EdDSA\"]",
+        )
+    } else {
+        e
+    }
+}
+
 /// In-memory metadata for `issuer`: every accepted algorithm, no optional endpoints.
 #[cfg(test)]
 pub(crate) fn test_discovery(issuer: &str) -> Discovery {
@@ -724,9 +745,9 @@ mod tests {
     async fn refreshed_discovery_is_visible_through_the_client() {
         let mut idp =
             FakeIdp::start(&[SigningAlgorithm::Rs256], &jwks(&[rsa_key()]), json!({})).await;
-        let client = OidcClient::discover(&oauth_config(&idp.issuer()), 60)
-            .await
-            .unwrap();
+        let mut cfg = oauth_config(&idp.issuer());
+        cfg.signing_algorithms = vec!["RS256".to_string(), "ES256".to_string()];
+        let client = OidcClient::discover(&cfg, 60).await.unwrap();
         assert_eq!(
             client.discovery().signing_algorithms,
             vec![SigningAlgorithm::Rs256]
@@ -781,6 +802,51 @@ mod tests {
         assert_eq!(
             client.discovery().signing_algorithms,
             vec![SigningAlgorithm::Ps256, SigningAlgorithm::Es256]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_es256_only_idp_names_the_stackpit_setting() {
+        for (advertised, configured) in [
+            (vec![SigningAlgorithm::Es256], vec![]),
+            (
+                vec![SigningAlgorithm::Es256, SigningAlgorithm::EdDsa],
+                vec![],
+            ),
+            (vec![SigningAlgorithm::EdDsa], vec!["EdDSA".to_string()]),
+        ] {
+            let idp = FakeIdp::start(&advertised, &jwks(&[rsa_key()]), json!({})).await;
+            let mut cfg = oauth_config(&idp.issuer());
+            cfg.signing_algorithms = configured.clone();
+            let result = OidcClient::discover(&cfg, 60).await;
+            if !configured.is_empty() {
+                assert!(result.is_ok(), "listing the algorithm opts in");
+                continue;
+            }
+            let msg = format!("{:#}", result.err().expect("discovery must fail"));
+            assert!(
+                msg.contains("[auth.oauth] signing_algorithms"),
+                "names the stackpit setting: {msg}"
+            );
+            assert!(
+                msg.starts_with(&format!("OIDC discovery failed for '{}'", idp.issuer())),
+                "{msg}"
+            );
+        }
+
+        let idp = FakeIdp::start(&[SigningAlgorithm::Rs256], &jwks(&[rsa_key()]), json!({})).await;
+        let mut cfg = oauth_config(&idp.issuer());
+        cfg.signing_algorithms = vec!["ES256".to_string()];
+        let msg = format!(
+            "{:#}",
+            OidcClient::discover(&cfg, 60)
+                .await
+                .err()
+                .expect("no overlap")
+        );
+        assert!(
+            !msg.contains("ES256 or EdDSA"),
+            "a configured list that misses the IdP is a different failure: {msg}"
         );
     }
 

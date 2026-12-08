@@ -242,11 +242,13 @@ redirect_uri  = "https://stackpit.example.com/web/auth/callback"
 
 `scopes` defaults to `openid email profile`. Add `offline_access` for refresh tokens where the IdP supports it (Hydra and Forseti do; Google and Entra don't). Against Keycloak, leave it out: when stackpit is the only client in a sign-in that asks for it, Keycloak keeps just an offline session, which ends its single sign-on and makes logout at Keycloak fail.
 
-ID and logout tokens are accepted when signed with RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384 or EdDSA and the IdP's discovery document lists that algorithm. RSA keys below 2048 bits are refused. To narrow that set, list the algorithms under `[auth.oauth]`; it applies to ID tokens, logout tokens and MCP access tokens, an unknown name refuses startup, and when none of the listed algorithms is one the IdP advertises, discovery fails:
+By default, ID and logout tokens are accepted when signed with RS256, RS384, RS512, PS256, PS384, PS512 or ES384 and the IdP's discovery document lists that algorithm. ES256 and EdDSA are supported but accepted only when listed explicitly; an IdP that advertises only those fails discovery with an error naming `[auth.oauth] signing_algorithms`. RSA keys below 2048 bits are refused. `signing_algorithms` under `[auth.oauth]` replaces the default set; it applies to ID tokens, logout tokens and MCP access tokens, an unknown name refuses startup, and when none of the listed algorithms is one the IdP advertises, discovery fails:
 
 ```toml
 [auth.oauth]
 signing_algorithms = ["RS256", "PS256", "ES384"]
+# an IdP that signs with ES256 or EdDSA:
+# signing_algorithms = ["ES256", "EdDSA"]
 ```
 
 A token without `kid` works when the IdP's JWKS holds exactly one key for its algorithm. An ID token addressed to more than stackpit is refused unless each extra audience is listed in `trusted_audiences` and `azp` names stackpit's client.

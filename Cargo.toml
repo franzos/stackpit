@@ -68,13 +68,11 @@ ipnet = "2"
 lru = "0.18"
 parking_lot = "0.12"
 arc-swap = "1"
-# Commercial license verification (src/commercial/): the OPLB/CBOR/Ed25519
-# wire-format decode + signature check lives in the MIT `signetlib` crate.
-# src/commercial/ keeps only the entitlement policy (feature gating,
-# grace/expiry, store, admin UI). Verify-only; the private key never ships.
-# ed25519-dalek stays to build the VerifyingKey from the baked-in pubkey.
-signetlib = "0.1"
-ed25519-dalek = "2"
+# Commercial license verification (src/commercial/): the OPLB/CBOR wire-format
+# decode + ML-DSA-65/Ed25519 composite signature check lives in the MIT
+# `signetlib` crate. src/commercial/ keeps only the entitlement policy (feature
+# gating, grace/expiry, store, admin UI). Verify-only; the private key never ships.
+signetlib = "0.3.1"
 simple_hll = "0.0.4"
 reqwest ={ version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 # Installed as the process-default provider in main: ring has no X25519MLKEM768.
@@ -104,7 +102,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # OAuth/OIDC relying party: discovery, JWKS, auth-code + PKCE, ID-token and
 # logout-token validation, end-session and revocation. The post-callback
 # session is the BFF token vault in the `oidc_grants` table (see src/oidc/).
-oidc-relying-party = "0.4.1"
+oidc-relying-party = "0.5"
 url = "2"
 # already in the tree via url/askama/axum, so making it direct adds no audit surface.
 percent-encoding = "2"
@@ -125,7 +123,7 @@ reqwest = { version = "0.12", default-features = false, features = ["cookies"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 # reuse the real cookie-hash instead of reimplementing it in the auth test.
 stackpit-auth = { path = "stackpit-auth" }
-oidc-relying-party = { version = "0.4.1", features = ["test-support"] }
+oidc-relying-party = { version = "0.5", features = ["test-support"] }
 # same crate axum's Form uses, for round-tripping form structs in unit tests.
 serde_urlencoded = "0.7"
 # HTML render snapshots (pre-i18n-retrofit baseline).

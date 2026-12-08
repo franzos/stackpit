@@ -128,4 +128,5 @@ flash-license-clear-failed = The license could not be removed. Check the server 
 flash-license-empty = Paste your license key to activate.
 flash-license-bad-signature = This license isn't valid for this installation. Double-check you pasted the right key.
 flash-license-wrong-product = This license isn't for Stackpit.
+flash-license-unsupported-format = This license key uses an older format that this version of Stackpit no longer accepts. Request a new license key.
 flash-license-unreadable = We couldn't read that license. Please check it and try again.

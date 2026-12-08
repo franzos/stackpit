@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.24] - 2026-12-08
+
+### Changed
+- License keys are signed with ML-DSA-65 plus Ed25519; v1 keys are no longer accepted
+- ES256 and EdDSA tokens are accepted only when listed in `signing_algorithms`
+
 ## [0.4.23] - 2026-12-07
 
 ### Security

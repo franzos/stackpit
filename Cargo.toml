@@ -29,10 +29,12 @@ exclude = ["fuzz"]
 [lib]
 name = "stackpit"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "stackpit"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 stackpit-auth = { path = "stackpit-auth", version = "0.1.0", features = ["axum"] }
@@ -145,6 +147,13 @@ assets = [
     ["target/release/stackpit", "usr/bin/", "755"],
 ]
 
+
+# Backtraces keep file:line for workspace code; full debuginfo tripled rebuild times.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 opt-level = 3

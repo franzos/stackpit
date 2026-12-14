@@ -22,9 +22,6 @@ jobs:
         with:
           key: sqlite
 
-      - name: Check
-        run: cargo check --no-default-features --features sqlite
-
       - name: Clippy
         run: cargo clippy --no-default-features --features sqlite -- -D warnings
 
@@ -81,9 +78,6 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           key: postgres
-
-      - name: Check
-        run: cargo check --no-default-features --features postgres
 
       - name: Clippy
         run: cargo clippy --no-default-features --features postgres -- -D warnings

@@ -47,44 +47,32 @@ jobs:
             stackpit-${{ matrix.target }}.tar.gz
             stackpit-${{ matrix.target }}.tar.gz.sha256
 
-  deb:
+  packages:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
 
-      - name: Install cargo-deb
+      - name: Install cargo-deb and cargo-generate-rpm
         uses: taiki-e/install-action@9114bf4d891761788c546334fd37538eae1bf8b3 # v2
         with:
-          tool: cargo-deb@3.8.0
+          tool: cargo-deb@3.8.0,cargo-generate-rpm@0.21.0
+
+      - name: Build
+        run: cargo build --release --locked
 
       - name: Build deb package
-        run: cargo deb -- --locked
+        run: cargo deb --no-build
+
+      - name: Build rpm package
+        run: cargo generate-rpm
 
       - name: Upload deb artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: stackpit-deb
           path: target/debian/*.deb
-
-  rpm:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
-
-      - name: Install cargo-generate-rpm
-        uses: taiki-e/install-action@9114bf4d891761788c546334fd37538eae1bf8b3 # v2
-        with:
-          tool: cargo-generate-rpm@0.21.0
-
-      - name: Build
-        run: cargo build --release --locked
-
-      - name: Build rpm package
-        run: cargo generate-rpm
 
       - name: Upload rpm artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -93,7 +81,7 @@ jobs:
           path: target/generate-rpm/*.rpm
 
   release:
-    needs: [build, deb, rpm]
+    needs: [build, packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write

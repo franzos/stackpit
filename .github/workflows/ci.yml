@@ -25,14 +25,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --no-default-features --features sqlite -- -D warnings
 
-      - name: Test
-        run: cargo test --no-default-features --features sqlite
-
-      # DB-backed integration suite (tests/ingestion.rs). The HTTP black-box
-      # suite (tests/integration.rs) needs a live, seeded server and stays on
+      # One build for unit tests and the DB-backed suite (tests/ingestion.rs).
+      # Targets are listed so the HTTP black-box suite (tests/integration.rs)
+      # stays out: it needs a live, seeded server and runs via
       # `make test-integration`; see the note in ci.yml's postgres job.
-      - name: Integration tests (DB-backed)
-        run: cargo test --no-default-features --features sqlite,integration-tests --test ingestion
+      - name: Test
+        run: cargo test --no-default-features --features sqlite,integration-tests --lib --test i18n_harness --test migration_parity --test ingestion
 
   audit:
     name: cargo-deny advisories
@@ -82,10 +80,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --no-default-features --features postgres -- -D warnings
 
-      - name: Test
-        run: cargo test --no-default-features --features postgres -- --test-threads=1
-
-      # DB-backed integration suite against the Postgres service above. Single
+      # Unit tests and the DB-backed suite against the Postgres service above. Single
       # threaded: every test shares one database and resets it with the dynamic
       # TRUNCATE in db::open_test_pool, so they must not interleave.
       #
@@ -95,5 +90,5 @@ jobs:
       # binary, generating a config + master key, starting the server on two
       # ports, and running scripts/generate-fake-data.py before the suite. It
       # stays on `make test-integration` for now.
-      - name: Integration tests (DB-backed)
-        run: cargo test --no-default-features --features postgres,integration-tests --test ingestion -- --test-threads=1
+      - name: Test
+        run: cargo test --no-default-features --features postgres,integration-tests --lib --test i18n_harness --test migration_parity --test ingestion -- --test-threads=1

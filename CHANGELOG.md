@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.25] - 2026-12-15
+
+### Fixed
+- Email: lettre 0.11.26 via polymail 0.1.9
+
 ## [0.4.24] - 2026-12-08
 
 ### Changed

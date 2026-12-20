@@ -256,6 +256,8 @@ pub async fn get_release_health(
             let total = acc.total;
             let crash_free_sessions = if total > 0 {
                 (total.saturating_sub(acc.crashed) as f64 / total as f64) * 100.0
+            } else if acc.crashed > 0 {
+                0.0
             } else {
                 100.0
             };
@@ -468,7 +470,8 @@ async fn list_all_releases_inner(
         count_qb.push_bind(project_id as i64);
     }
     if let Some(ref query) = filter.query {
-        count_qb.push(" AND r.version LIKE ");
+        count_qb.push(" AND r.version");
+        count_qb.push(super::LIKE_CI);
         count_qb.push_bind(super::like_contains(query));
         count_qb.push(" ESCAPE '\\'");
     }
@@ -559,7 +562,8 @@ fn push_releases_page(
         qb.push_bind(project_id as i64);
     }
     if let Some(ref query) = filter.query {
-        qb.push(" AND release LIKE ");
+        qb.push(" AND release");
+        qb.push(super::LIKE_CI);
         qb.push_bind(super::like_contains(query));
         qb.push(" ESCAPE '\\'");
     }
@@ -581,7 +585,8 @@ fn push_releases_page(
         qb.push_bind(project_id as i64);
     }
     if let Some(ref query) = filter.query {
-        qb.push(" AND tag_value LIKE ");
+        qb.push(" AND tag_value");
+        qb.push(super::LIKE_CI);
         qb.push_bind(super::like_contains(query));
         qb.push(" ESCAPE '\\'");
     }
@@ -621,7 +626,8 @@ fn push_releases_page(
         qb.push_bind(project_id as i64);
     }
     if let Some(ref query) = filter.query {
-        qb.push(" AND r.version LIKE ");
+        qb.push(" AND r.version");
+        qb.push(super::LIKE_CI);
         qb.push_bind(super::like_contains(query));
         qb.push(" ESCAPE '\\'");
     }
@@ -752,6 +758,16 @@ mod tests {
 
         // total=1, crashed=2 -> must clamp to 0%, never panic or wrap.
         let health = health_all(&pool, 1).await;
+        assert_eq!(health[0].crash_free_rate, 0.0);
+    }
+
+    #[tokio::test]
+    async fn crash_free_sessions_is_zero_when_only_crashes_are_recorded() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        insert_agg(&pool, 1, "app@1.0", "prod", 0, 1, 0, 0, None, None).await;
+
+        let health = health_all(&pool, 1).await;
+        assert_eq!(health[0].total_sessions, 0);
         assert_eq!(health[0].crash_free_rate, 0.0);
     }
 
@@ -1146,6 +1162,33 @@ mod tests {
             .find(|r| r.version == "v1.0")
             .expect("ingested release listed");
         assert_eq!(ingested.event_count, 1);
+    }
+
+    #[tokio::test]
+    async fn list_all_releases_query_is_case_insensitive() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let org = insert_org_rel(&pool, "rel-ci-org").await;
+        insert_project_rel(&pool, 651, org).await;
+        insert_event_with_release(&pool, "rc1", 651, "Checkout@2.0").await;
+        sqlx::query(sql!(
+            "INSERT INTO issue_tag_values (project_id, fingerprint, tag_key, tag_value, count)
+             VALUES (651, 'fp-rc', 'release', 'Checkout@2.0', 1)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let filter = ReleaseFilter {
+            query: Some("checkout@2".to_string()),
+            ..Default::default()
+        };
+        let page = list_all_releases(&pool, &filter, &Page::new(None, None), None, Some(org))
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].event_count, 1);
+        assert_eq!(page.items[0].issue_count, 1);
     }
 
     // The list is paginated in SQL, so ordering has to happen there: sorting the

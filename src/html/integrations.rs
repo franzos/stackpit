@@ -131,44 +131,41 @@ pub async fn create(
             // per-integration token and is only offered when the instance
             // provider is itself SMTP.
             let is_smtp = provider_str == "smtp";
+            let has_form_secret = form
+                .secret
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
             if is_smtp {
                 if email_provider::provider_label(&email_cfg.provider) != "smtp" {
                     return flash::redirect(INTEGRATIONS_PATH, flash::SMTP_NOT_CONFIGURED);
                 }
             } else {
-                let has_form_secret = form
-                    .secret
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty());
                 let has_global_token =
                     email_provider::global_api_token(&email_cfg.provider, provider_str).is_some();
                 if !has_form_secret && !has_global_token {
                     return flash::redirect(INTEGRATIONS_PATH, flash::API_TOKEN_REQUIRED);
                 }
             }
-            let has_form_from = form
+            // Mail on the instance's credentials always carries the instance From.
+            let own_credentials = !is_smtp && has_form_secret;
+            let form_from = form
                 .from_address
                 .as_deref()
                 .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            if !has_form_from && email_cfg.from_address.is_none() {
+                .filter(|f| !f.is_empty() && own_credentials);
+            if form_from.is_none() && email_cfg.from_address.is_none() {
                 return flash::redirect(INTEGRATIONS_PATH, flash::FROM_ADDRESS_REQUIRED);
             }
             let mut cfg = serde_json::json!({ "provider": provider_str });
-            if let Some(from) = form
-                .from_address
-                .as_deref()
-                .map(str::trim)
-                .filter(|f| !f.is_empty())
-            {
+            if let Some(from) = form_from {
                 cfg["from"] = serde_json::json!(from);
             }
             if let Some(name) = form
                 .from_name
                 .as_deref()
                 .map(str::trim)
-                .filter(|n| !n.is_empty())
+                .filter(|n| !n.is_empty() && own_credentials)
             {
                 cfg["from_name"] = serde_json::json!(name);
             }
@@ -2310,6 +2307,61 @@ mod tests {
             "a message this specific has to render, not travel in a URL"
         );
         assert!(location_of(&r).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_credential_email_integration_stores_no_from() {
+        let pool = crate::db::open_test_pool().await;
+        let active = owner_of(&pool, 9, 90).await;
+        let (mut state, _chans) = crate::server::AppState::for_test(pool.clone());
+        state.config = std::sync::Arc::new(crate::config::Config {
+            email: Some(email_cfg(Some("alerts@stackpit.test"))),
+            ..crate::config::Config::default()
+        });
+
+        let spoof = |name: &str| CreateForm {
+            provider: Some("postmark".into()),
+            from_address: Some("ceo@victim.test".into()),
+            from_name: Some("CEO".into()),
+            to_address: Some("ops@example.com".into()),
+            ..create_form(name, "email", "")
+        };
+
+        let r = create(
+            State(state.clone()),
+            Chrome(test_chrome()),
+            active.clone(),
+            Form(spoof("borrowed")),
+        )
+        .await;
+        assert_eq!(
+            location_of(&r),
+            format!("{INTEGRATIONS_PATH}?flash=integration-created")
+        );
+        let stored = queries::integrations::list_integrations(&pool, Some(active.session_org_id))
+            .await
+            .unwrap();
+        let config: serde_json::Value =
+            serde_json::from_str(stored[0].config.as_deref().unwrap()).unwrap();
+        assert!(config.get("from").is_none(), "stored {config}");
+        assert!(config.get("from_name").is_none(), "stored {config}");
+
+        state.config = std::sync::Arc::new(crate::config::Config {
+            email: Some(email_cfg(None)),
+            ..crate::config::Config::default()
+        });
+        let r = create(
+            State(state),
+            Chrome(test_chrome()),
+            active,
+            Form(spoof("no-instance-from")),
+        )
+        .await;
+        assert_eq!(
+            location_of(&r),
+            format!("{INTEGRATIONS_PATH}?flash=from-address-required"),
+            "a form From cannot stand in for the instance one on borrowed credentials"
+        );
     }
 
     // The success path is not reachable here: every non-email kind passes through

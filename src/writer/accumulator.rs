@@ -363,15 +363,9 @@ impl Accumulators {
                 .entry(key)
                 .or_insert_with(SessionDelta::new);
 
-            // A session in a terminal state still counts toward the total. An
-            // individual `crashed`/`errored`/`abnormal` update with init=false
-            // carries total=0, so floor the total at the terminal count to keep
-            // crashed+errored+abnormal <= total. Aggregates already satisfy this.
-            let terminal = bucket
-                .crashed
-                .saturating_add(bucket.errored)
-                .saturating_add(bucket.abnormal);
-            delta.total = delta.total.saturating_add(bucket.total.max(terminal));
+            // An individual session counts toward the total on its init update
+            // only; its terminal update adds to the failure counters alone.
+            delta.total = delta.total.saturating_add(bucket.total);
             delta.crashed = delta.crashed.saturating_add(bucket.crashed);
             delta.errored = delta.errored.saturating_add(bucket.errored);
             delta.abnormal = delta.abnormal.saturating_add(bucket.abnormal);
@@ -651,6 +645,27 @@ mod tests {
         assert!(!acc.is_empty());
     }
 
+    #[test]
+    fn client_report_accumulation_caps_entries() {
+        let entries = |reason: &str| {
+            (0..100)
+                .map(|i| serde_json::json!({"category": "error", "reason": format!("{reason}{i}"), "quantity": 1}))
+                .collect::<Vec<_>>()
+        };
+        let body = serde_json::json!({
+            "discarded_events": entries("d"),
+            "rate_limited_events": entries("r"),
+        });
+        let mut acc = Accumulators::new();
+        acc.accumulate(&client_report_event("cap", 1, 0, &body));
+        assert_eq!(acc.client_report_outcomes.len(), 128);
+        let key = |r: &str| (1, 0, "error".to_string(), r.to_string());
+        assert!(acc.client_report_outcomes.contains_key(&key("d63")));
+        assert!(!acc.client_report_outcomes.contains_key(&key("d64")));
+        assert!(acc.client_report_outcomes.contains_key(&key("r63")));
+        assert!(!acc.client_report_outcomes.contains_key(&key("r64")));
+    }
+
     use crate::ingest::models::SessionBucket;
 
     fn session_event(event_id: &str, ts: i64, bucket: SessionBucket) -> StorableEvent {
@@ -713,23 +728,61 @@ mod tests {
     }
 
     #[test]
-    fn crashed_init_false_session_still_counts_toward_total() {
+    fn non_init_terminal_update_adds_nothing_to_total() {
         let mut acc = Accumulators::new();
         let ts = 1_609_459_200; // 2021-01-01 00:00:00 UTC
-                                // Mirrors the envelope output for a `crashed` session with init=false:
-                                // total=0 but crashed=1. The accumulator must floor total at crashed.
         acc.accumulate(&session_event("s", ts, sess_bucket(ts, 0, 1)));
 
         let key = (1u64, "app@1.0".to_string(), "prod".to_string(), ts);
         let d = &acc.session_aggregates[&key];
-        assert!(
-            d.crashed <= d.total,
-            "crashed {} must not exceed total {}",
-            d.crashed,
-            d.total
-        );
-        assert_eq!(d.total, 1);
+        assert_eq!(d.total, 0);
         assert_eq!(d.crashed, 1);
+    }
+
+    /// Runs session payloads through the envelope parser into one accumulator.
+    fn accumulate_session_payloads(payloads: &[&str]) -> Accumulators {
+        let mut acc = Accumulators::new();
+        for (i, payload) in payloads.iter().enumerate() {
+            let mut e = StorableEvent::new(
+                format!("s{i}"),
+                ItemType::Session,
+                payload.as_bytes().to_vec(),
+                1,
+                "k".to_string(),
+            );
+            crate::ingest::envelope::extract_fields_for_test(
+                payload.as_bytes(),
+                &ItemType::Session,
+                &mut e,
+            );
+            acc.accumulate(&e);
+        }
+        acc
+    }
+
+    fn single_session_delta(acc: &Accumulators) -> (u64, u64, u64, u64) {
+        assert_eq!(acc.session_aggregates.len(), 1);
+        let d = acc.session_aggregates.values().next().unwrap();
+        (d.total, d.errored, d.crashed, d.abnormal)
+    }
+
+    #[test]
+    fn init_errored_exited_sequence_counts_one_session_one_errored() {
+        let acc = accumulate_session_payloads(&[
+            r#"{"sid":"s1","init":true,"status":"ok","errors":0,"attrs":{}}"#,
+            r#"{"sid":"s1","status":"ok","errors":1,"attrs":{}}"#,
+            r#"{"sid":"s1","status":"exited","errors":1,"attrs":{}}"#,
+        ]);
+        assert_eq!(single_session_delta(&acc), (1, 1, 0, 0));
+    }
+
+    #[test]
+    fn init_then_crashed_counts_one_session_one_crashed() {
+        let acc = accumulate_session_payloads(&[
+            r#"{"sid":"s1","init":true,"status":"ok","errors":0,"attrs":{}}"#,
+            r#"{"sid":"s1","status":"crashed","errors":1,"attrs":{}}"#,
+        ]);
+        assert_eq!(single_session_delta(&acc), (1, 0, 1, 0));
     }
 
     #[test]

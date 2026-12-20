@@ -3,7 +3,9 @@ use oidc_relying_party::discovery::ClientAuthMethod;
 use secrecy::ExposeSecret;
 use std::path::Path;
 
-use super::url::{url_origin, validate_absolute_http_url, validate_issuer_url_scheme};
+use super::url::{
+    is_plain_http_remote, url_origin, validate_absolute_http_url, validate_issuer_url_scheme,
+};
 use super::{Category, Config, StorageConfig};
 
 /// Hard cap on `refresh_token_max_ttl_secs`. Larger values would let
@@ -117,8 +119,7 @@ impl Config {
             .parse::<SocketAddr>()
             .map(|addr| addr.ip().is_loopback())
             .unwrap_or(false);
-        let auth_enabled = self.server.admin_token.is_some() || self.auth.oauth.is_enabled();
-        if auth_enabled && !admin_loopback && !self.server.force_secure_cookies {
+        if self.auth_enabled() && !admin_loopback && !self.server.force_secure_cookies {
             anyhow::bail!(
                 "server.bind '{}' is not loopback and auth is enabled, but \
                  server.force_secure_cookies = false. Hostile-internet deployments \
@@ -221,6 +222,44 @@ impl Config {
         self.validate_auth()?;
 
         Ok(())
+    }
+
+    fn auth_enabled(&self) -> bool {
+        self.server.admin_token.is_some() || self.auth.oauth.is_enabled()
+    }
+
+    /// Call after the tracing subscriber is installed; `validate` runs before it.
+    pub fn warn_insecure_setup(&self) {
+        if self.session_cookies_unsecured() {
+            tracing::warn!(
+                "auth is enabled but session cookies are not Secure; set server.external_url to \
+                 an https:// URL or server.force_secure_cookies = true"
+            );
+        }
+        for (field, url) in self.plain_http_mcp_urls() {
+            tracing::warn!("{field} '{url}' uses plain http to a non-loopback host");
+        }
+    }
+
+    fn plain_http_mcp_urls(&self) -> Vec<(&'static str, &str)> {
+        let mcp = &self.auth.mcp;
+        if !mcp.is_enabled() {
+            return Vec::new();
+        }
+        [
+            ("auth.mcp.introspection_url", &mcp.introspection_url),
+            ("auth.mcp.jwks_url", &mcp.jwks_url),
+        ]
+        .into_iter()
+        .filter_map(|(field, url)| {
+            let url = url.as_deref()?;
+            is_plain_http_remote(url).then_some((field, url))
+        })
+        .collect()
+    }
+
+    fn session_cookies_unsecured(&self) -> bool {
+        self.auth_enabled() && !self.server.cookies_should_be_secure()
     }
 
     /// OAuth/MCP validation: hard errors (insecure issuer URL, silently-empty
@@ -388,6 +427,43 @@ mod tests {
         with_admin_token(&"a".repeat(32))
             .validate()
             .expect("32 characters is enough");
+    }
+
+    #[test]
+    fn plain_http_mcp_urls_are_listed_only_with_mcp_enabled() {
+        let mut cfg = Config::default();
+        cfg.auth.mcp.introspection_url = Some("http://hydra:4445/admin/oauth2/introspect".into());
+        cfg.auth.mcp.jwks_url = Some("http://127.0.0.1:4444/.well-known/jwks.json".into());
+        assert!(cfg.plain_http_mcp_urls().is_empty(), "mcp disabled");
+
+        cfg.auth.mcp.audience = Some("https://stackpit.example.com/mcp".into());
+        assert_eq!(
+            cfg.plain_http_mcp_urls(),
+            [(
+                "auth.mcp.introspection_url",
+                "http://hydra:4445/admin/oauth2/introspect"
+            )]
+        );
+    }
+
+    #[test]
+    fn insecure_cookie_setup_detection() {
+        assert!(!Config::default().session_cookies_unsecured(), "no auth");
+
+        let token = "a".repeat(32);
+        assert!(with_admin_token(&token).session_cookies_unsecured());
+
+        let mut http_external = with_admin_token(&token);
+        http_external.server.external_url = Some("http://stackpit.example.com".into());
+        assert!(http_external.session_cookies_unsecured());
+
+        let mut https_external = with_admin_token(&token);
+        https_external.server.external_url = Some("https://stackpit.example.com".into());
+        assert!(!https_external.session_cookies_unsecured());
+
+        let mut forced = with_admin_token(&token);
+        forced.server.force_secure_cookies = true;
+        assert!(!forced.session_cookies_unsecured());
     }
 
     #[test]

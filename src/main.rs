@@ -121,6 +121,7 @@ fn main() -> anyhow::Result<()> {
                 .init();
 
             config::warn_if_group_or_world_readable(&config_path);
+            config.warn_insecure_setup();
 
             cli_run(server::run(config, ingest_only))?;
         }

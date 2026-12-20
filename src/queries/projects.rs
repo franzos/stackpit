@@ -21,6 +21,9 @@ const NAV_COUNTS_TTL: Duration = Duration::from_secs(30);
 /// Ids above this are never auto-provisioned and are ignored when picking the next id.
 pub const MAX_AUTO_PROVISION_ID: u64 = (i64::MAX / 2) as u64;
 
+#[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+const CREATE_PROJECT_LOCK_KEY: i64 = -1;
+
 /// Which orgs a project listing covers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum OrgScope {
@@ -678,6 +681,13 @@ pub async fn create_project(
 ) -> Result<(u64, String)> {
     let mut tx = crate::db::begin_write(pool).await?;
 
+    // Serialises id allocation; the key sits outside the org-id range the member guards lock on.
+    #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+    sqlx::query(sql!("SELECT pg_advisory_xact_lock(?1)"))
+        .bind(CREATE_PROJECT_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+
     let row = sqlx::query(sql!(
         "SELECT MAX(id) FROM (
             SELECT MAX(project_id) AS id FROM projects WHERE project_id <= ?1
@@ -1019,7 +1029,8 @@ pub async fn upsert_synced_project(
 }
 
 /// Upsert a project key imported from a Sentry sync.
-/// Inserts the key if it doesn't exist yet, otherwise leaves it alone.
+/// Inserts an active key if it doesn't exist yet, otherwise leaves it alone.
+/// An inactive key is not imported, and a row left by an earlier sync is deleted.
 pub async fn upsert_synced_key(
     pool: &crate::db::DbPool,
     project_id: u64,
@@ -1027,15 +1038,23 @@ pub async fn upsert_synced_key(
     label: Option<&str>,
     active: bool,
 ) -> Result<()> {
-    let status = if active { "active" } else { "inactive" };
+    if !active {
+        sqlx::query(sql!(
+            "DELETE FROM project_keys WHERE public_key = ?1 AND project_id = ?2"
+        ))
+        .bind(public_key)
+        .bind(project_id as i64)
+        .execute(pool)
+        .await?;
+        return Ok(());
+    }
 
     sqlx::query(sql!(
-        "INSERT INTO project_keys (public_key, project_id, status, label) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO project_keys (public_key, project_id, status, label) VALUES (?1, ?2, 'active', ?3)
          ON CONFLICT (public_key) DO NOTHING"
     ))
     .bind(public_key)
     .bind(project_id as i64)
-    .bind(status)
     .bind(label)
     .execute(pool)
     .await?;
@@ -2238,6 +2257,64 @@ mod tests {
         assert_eq!(first, 6);
         let (second, _key) = create_project(&pool, 1, "b", None).await.unwrap();
         assert_eq!(second, 7);
+    }
+
+    #[tokio::test]
+    async fn synced_inactive_key_is_skipped_and_stale_row_removed() {
+        let pool = open_test_db().await;
+        upsert_synced_project(&pool, 77, "svc", 1).await.unwrap();
+        let stale = "0123456789abcdef0123456789abcdef";
+        let fresh = "fedcba9876543210fedcba9876543210";
+        let count = |key: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql!(
+                    "SELECT COUNT(*) FROM project_keys WHERE public_key = ?1"
+                ))
+                .bind(key)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        upsert_synced_key(&pool, 77, stale, None, true)
+            .await
+            .unwrap();
+        assert_eq!(count(stale).await, 1);
+        upsert_synced_key(&pool, 77, stale, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            count(stale).await,
+            0,
+            "inactive upstream key must be removed"
+        );
+
+        upsert_synced_key(&pool, 77, fresh, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            count(fresh).await,
+            0,
+            "inactive upstream key must not be imported"
+        );
+    }
+
+    #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+    #[tokio::test]
+    async fn concurrent_create_project_gets_distinct_ids() {
+        let pool = open_test_db().await;
+        let results = futures::future::join_all(
+            (0..8).map(|i| create_project(&pool, 1, if i % 2 == 0 { "a" } else { "b" }, None)),
+        )
+        .await;
+        let mut ids: Vec<u64> = results
+            .into_iter()
+            .map(|r| r.expect("create_project").0)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=8).collect::<Vec<u64>>());
     }
 
     #[cfg(feature = "sqlite")]

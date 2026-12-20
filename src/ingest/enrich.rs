@@ -90,7 +90,7 @@ fn extract_title_inner(
         .get("exception")
         .and_then(|e| e.get("values"))
         .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| arr.last())
     {
         let exc_type = exc.get("type").and_then(|v| v.as_str()).unwrap_or("Error");
         let exc_value = lenient_field(exc, "value").unwrap_or_default();
@@ -196,6 +196,19 @@ mod tests {
             event.title.as_deref(),
             Some("TypeError: null is not an object")
         );
+    }
+
+    #[test]
+    fn chained_exception_title_is_the_last() {
+        let json = serde_json::json!({
+            "exception": {"values": [
+                {"type": "ValueError", "value": "bad value"},
+                {"type": "RuntimeError", "value": "runtime issue"}
+            ]}
+        });
+        let mut event = make_event(&json, ItemType::Event);
+        enrich_event(&mut event);
+        assert_eq!(event.title.as_deref(), Some("RuntimeError: runtime issue"));
     }
 
     // The React Native console integration forwards the console argument list,

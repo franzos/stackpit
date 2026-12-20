@@ -184,6 +184,8 @@ async fn writer_loop(
     // Reserved byte weight of retry_pending, captured before compression so the decrement matches what send reserved (compression shrinks payloads in place).
     let mut retry_pending_bytes: usize = 0;
     let mut retry_backoff = RETRY_BACKOFF_INITIAL;
+    // Set by the sentinel or a closed channel: take what is queued, then exit.
+    let mut stopping = false;
 
     let flush_interval = std::time::Duration::from_millis(AGGREGATION_FLUSH_INTERVAL_MS as u64);
     let mut tick = tokio::time::interval(flush_interval);
@@ -217,78 +219,92 @@ async fn writer_loop(
             }
         }
 
-        let first = tokio::select! {
-            biased;
-
-            msg = rx.recv() => match msg {
-                Some(Shutdown) | None => {
+        let first = if stopping {
+            match try_recv_event(&mut rx) {
+                Some(msg) => msg,
+                None => {
                     flush_remaining_aggregation(pool, &mut accumulators, notify_tx, "final").await;
                     return;
                 }
-                Some(msg) => msg,
-            },
-
-            // Reliable stop: fires once the channel has drained to empty (recv is
-            // biased-first, so pending data is always processed before this arm),
-            // even if the Shutdown sentinel never made it into a full channel.
-            _ = shutdown.cancelled() => {
-                flush_remaining_aggregation(pool, &mut accumulators, notify_tx, "shutdown").await;
-                return;
             }
+        } else {
+            tokio::select! {
+                biased;
 
-            _ = tick.tick() => {
-                flush_remaining_aggregation(pool, &mut accumulators, notify_tx, "periodic").await;
-                continue;
+                msg = rx.recv() => match msg {
+                    Some(Shutdown) => {
+                        stopping = true;
+                        continue;
+                    }
+                    Some(msg) => msg,
+                    None => {
+                        flush_remaining_aggregation(pool, &mut accumulators, notify_tx, "final").await;
+                        return;
+                    }
+                },
+
+                // Reliable stop: fires once the channel has drained to empty (recv is
+                // biased-first, so pending data is always processed before this arm),
+                // even if the Shutdown sentinel never made it into a full channel.
+                _ = shutdown.cancelled() => {
+                    flush_remaining_aggregation(pool, &mut accumulators, notify_tx, "shutdown").await;
+                    return;
+                }
+
+                _ = tick.tick() => {
+                    flush_remaining_aggregation(pool, &mut accumulators, notify_tx, "periodic").await;
+                    continue;
+                }
             }
-        };
-
-        let first = match first {
-            msg @ Event(_) | msg @ EventWithAttachments(_, _) => msg,
-            Shutdown => continue,
         };
 
         let mut batch = Vec::with_capacity(batch_cap);
         batch.push(first);
-
-        while batch.len() < batch_cap {
-            match rx.try_recv() {
-                Ok(Shutdown) => {
-                    let bytes = batch_bytes(&batch);
-                    if !flush_batch(pool, &mut batch, &mut accumulators, notify_tx).await {
-                        // No further loop iteration to retry in.
-                        account_dropped(ingest_stats, &batch);
-                    }
-                    queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
-                    flush_remaining_aggregation(pool, &mut accumulators, notify_tx, "shutdown")
-                        .await;
-                    return;
-                }
-                Ok(msg @ Event(_)) | Ok(msg @ EventWithAttachments(_, _)) => {
-                    batch.push(msg);
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    let bytes = batch_bytes(&batch);
-                    if !flush_batch(pool, &mut batch, &mut accumulators, notify_tx).await {
-                        // No further loop iteration to retry in.
-                        account_dropped(ingest_stats, &batch);
-                    }
-                    queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
-                    flush_remaining_aggregation(pool, &mut accumulators, notify_tx, "disconnect")
-                        .await;
-                    return;
-                }
-            }
-        }
+        stopping |= fill_batch(&mut rx, &mut batch, batch_cap);
 
         let bytes = batch_bytes(&batch);
-        if !flush_batch(pool, &mut batch, &mut accumulators, notify_tx).await {
+        if flush_batch(pool, &mut batch, &mut accumulators, notify_tx).await {
+            queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        } else if stopping {
+            // No backoff ladder while stopping.
+            account_dropped(ingest_stats, &batch);
+            queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        } else {
             std::mem::swap(&mut retry_pending, &mut batch);
             retry_pending_bytes = bytes;
-        } else {
-            queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
         }
     }
+}
+
+/// Next queued event without waiting, skipping extra sentinels; `None` once the
+/// channel is empty or closed.
+fn try_recv_event(rx: &mut tokio::sync::mpsc::Receiver<WriteMsg>) -> Option<WriteMsg> {
+    loop {
+        match rx.try_recv() {
+            Ok(Shutdown) => {}
+            Ok(msg) => return Some(msg),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Tops `batch` up to `batch_cap` from whatever is queued; returns whether a
+/// sentinel or a closed channel was seen, so the caller switches to draining.
+fn fill_batch(
+    rx: &mut tokio::sync::mpsc::Receiver<WriteMsg>,
+    batch: &mut Vec<WriteMsg>,
+    batch_cap: usize,
+) -> bool {
+    let mut stop = false;
+    while batch.len() < batch_cap {
+        match rx.try_recv() {
+            Ok(Shutdown) => stop = true,
+            Ok(msg) => batch.push(msg),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return true,
+        }
+    }
+    stop
 }
 
 /// Forward a batch scratch to the aggregation task (awaits if it's behind,
@@ -321,6 +337,8 @@ async fn insert_worker_loop(
     let mut retry_pending: Vec<WriteMsg> = Vec::new();
     let mut retry_pending_bytes: usize = 0;
     let mut retry_backoff = RETRY_BACKOFF_INITIAL;
+    // Set by this worker's sentinel or a closed channel: take what is queued, then exit.
+    let mut stopping = false;
 
     loop {
         // Retry a previously failed batch before accepting new work, backing off
@@ -353,38 +371,33 @@ async fn insert_worker_loop(
             }
         }
 
-        let first = tokio::select! {
-            biased;
-
-            msg = rx.recv() => match msg {
-                Some(Shutdown) | None => return,
+        let first = if stopping {
+            match try_recv_event(&mut rx) {
                 Some(msg) => msg,
-            },
+                None => return,
+            }
+        } else {
+            tokio::select! {
+                biased;
 
-            // Reliable stop, independent of the (possibly full) data channel.
-            // Biased recv drains pending work first; this arm fires only once empty.
-            _ = shutdown.cancelled() => return,
+                msg = rx.recv() => match msg {
+                    Some(Shutdown) => {
+                        stopping = true;
+                        continue;
+                    }
+                    Some(msg) => msg,
+                    None => return,
+                },
+
+                // Reliable stop, independent of the (possibly full) data channel.
+                // Biased recv drains pending work first; this arm fires only once empty.
+                _ = shutdown.cancelled() => return,
+            }
         };
 
         let mut batch = Vec::with_capacity(batch_cap);
         batch.push(first);
-        let mut shutdown_after = false;
-        while batch.len() < batch_cap {
-            match rx.try_recv() {
-                Ok(Shutdown) => {
-                    shutdown_after = true;
-                    break;
-                }
-                Ok(msg @ Event(_)) | Ok(msg @ EventWithAttachments(_, _)) => {
-                    batch.push(msg);
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    shutdown_after = true;
-                    break;
-                }
-            }
-        }
+        stopping |= fill_batch(&mut rx, &mut batch, batch_cap);
 
         let bytes = batch_bytes(&batch);
         match flush_batch_insert_only(pool, &mut batch).await {
@@ -392,8 +405,8 @@ async fn insert_worker_loop(
                 queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
                 forward_scratch(&agg_tx, scratch).await;
             }
-            None if shutdown_after => {
-                // No further loop iteration to retry in.
+            None if stopping => {
+                // No backoff ladder while stopping.
                 account_dropped(ingest_stats, &batch);
                 queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
             }
@@ -401,9 +414,6 @@ async fn insert_worker_loop(
                 std::mem::swap(&mut retry_pending, &mut batch);
                 retry_pending_bytes = bytes;
             }
-        }
-        if shutdown_after {
-            return;
         }
     }
 }
@@ -1067,9 +1077,11 @@ mod tests {
         let mut synced = event_with_env_release("sdk2", "sdkfp");
         synced.tags = batched.tags.clone();
         assert!(insert_event(&pool, &synced).await.unwrap());
-        crate::queries::event_writes::upsert_issue_from_event(&pool, &synced)
+        let mut tx = crate::db::begin_write(&pool).await.unwrap();
+        crate::queries::event_writes::upsert_issue_from_event(&mut tx, &synced)
             .await
             .unwrap();
+        tx.commit().await.unwrap();
 
         assert_eq!(
             tag_rows(&pool, "sdkfp", "environment").await,
@@ -1965,6 +1977,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_update_sequence_stores_one_session_one_errored() {
+        let pool = test_pool().await;
+        let mut acc = Accumulators::new();
+        let payloads = [
+            r#"{"sid":"s1","init":true,"status":"ok","errors":0,"attrs":{"release":"app@seq"}}"#,
+            r#"{"sid":"s1","status":"ok","errors":1,"attrs":{"release":"app@seq"}}"#,
+            r#"{"sid":"s1","status":"exited","errors":1,"attrs":{"release":"app@seq"}}"#,
+        ];
+        for (i, payload) in payloads.iter().enumerate() {
+            let mut e = StorableEvent::new(
+                format!("seq{i}"),
+                ItemType::Session,
+                payload.as_bytes().to_vec(),
+                1,
+                "k".to_string(),
+            );
+            crate::ingest::envelope::extract_fields_for_test(
+                payload.as_bytes(),
+                &ItemType::Session,
+                &mut e,
+            );
+            insert_event(&pool, &e).await.unwrap();
+            acc.accumulate(&e);
+        }
+        flush_aggregation(&pool, &mut acc, None).await.unwrap();
+
+        let row: (i64, i64) = sqlx::query_as(
+            "SELECT sessions_total, sessions_errored FROM session_aggregates WHERE release = 'app@seq'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (1, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sessions_across_days_flush_separate_rows() {
         let pool = test_pool().await;
         let mut acc = Accumulators::new();
@@ -2206,6 +2254,148 @@ mod tests {
         assert_eq!(entry.get("body").and_then(|v| v.as_str()), Some("first"));
     }
 
+    type SpanTableRow = (
+        String,
+        i64,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+    );
+
+    type LogTableRow = (
+        Vec<u8>,
+        i64,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parsed_span_and_log_batch_store_their_rows() {
+        let pool = test_pool().await;
+        let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let span = serde_json::json!({
+            "span_id": "5b1c2d3e4f506172", "trace_id": trace,
+            "parent_span_id": "00f067aa0ba902b7", "op": "db.query",
+            "description": "SELECT 1", "status": "ok",
+            "start_timestamp": 1_700_000_000.0, "timestamp": 1_700_000_001.5,
+            "release": "leo@1.0", "environment": "prod",
+        });
+        let first = serde_json::json!({
+            "timestamp": 1_700_000_100, "level": "warn", "body": "first",
+            "trace_id": trace, "span_id": "5b1c2d3e4f506172", "attributes": {"k": "v"},
+        });
+        let second =
+            serde_json::json!({"timestamp": 1_700_000_200, "level": "error", "body": "second"});
+        let logs = serde_json::json!({"items": [first.clone(), second.clone()]});
+        let body = format!("{{}}\n{{\"type\":\"span\"}}\n{span}\n{{\"type\":\"log\"}}\n{logs}\n");
+        let auth = crate::ingest::auth::SentryAuth {
+            sentry_key: "k".to_string(),
+        };
+        let parsed = crate::ingest::envelope::parse(body.as_bytes(), 1, &auth).unwrap();
+        assert_eq!(parsed.events.len(), 2);
+        flush_msgs(
+            &pool,
+            parsed.events.into_iter().map(WriteMsg::Event).collect(),
+        )
+        .await;
+
+        let spans: Vec<SpanTableRow> = sqlx::query_as(
+            "SELECT span_id, project_id, public_key, timestamp, release, environment, trace_id, \
+             parent_span_id, op, description, status, duration_ms, start_ms FROM spans",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(spans.len(), 1);
+        let r = spans.into_iter().next().unwrap();
+        assert_eq!(
+            (r.0, r.1, r.2, r.3, r.4, r.5, r.6),
+            (
+                "5b1c2d3e4f506172".to_string(),
+                1,
+                "k".to_string(),
+                1_700_000_002,
+                s("leo@1.0"),
+                s("prod"),
+                s(trace),
+            )
+        );
+        assert_eq!(
+            (r.7, r.8, r.9, r.10, r.11, r.12),
+            (
+                s("00f067aa0ba902b7"),
+                s("db.query"),
+                s("SELECT 1"),
+                s("ok"),
+                Some(1500),
+                Some(1_700_000_000_000),
+            )
+        );
+
+        let rows: Vec<LogTableRow> = sqlx::query_as(
+            "SELECT payload, project_id, public_key, timestamp, release, environment, trace_id, \
+             span_id, level, body, attributes FROM logs ORDER BY timestamp",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        let decoded: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|r| serde_json::from_slice(&zstd::decode_all(r.0.as_slice()).unwrap()).unwrap())
+            .collect();
+        assert_eq!(decoded, vec![first, second]);
+        let columns: Vec<_> = rows
+            .into_iter()
+            .map(|r| (r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10))
+            .collect();
+        assert_eq!(
+            columns,
+            vec![
+                (
+                    1,
+                    "k".to_string(),
+                    1_700_000_100,
+                    None,
+                    None,
+                    s(trace),
+                    s("5b1c2d3e4f506172"),
+                    s("warning"),
+                    s("first"),
+                    s(r#"{"k":"v"}"#),
+                ),
+                (
+                    1,
+                    "k".to_string(),
+                    1_700_000_200,
+                    None,
+                    None,
+                    None,
+                    None,
+                    s("error"),
+                    s("second"),
+                    None,
+                ),
+            ]
+        );
+    }
+
     #[cfg(all(feature = "sqlite", not(feature = "postgres")))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cross_hour_rows_merge_in_list() {
@@ -2339,6 +2529,100 @@ mod tests {
         assert_eq!(result.items[1].event_id, "fast");
         assert_eq!(result.items[2].event_id, "none");
         assert!(result.items[2].duration_ms.is_none());
+    }
+
+    // --- shutdown drain ---
+
+    fn drain_event(id: &str) -> WriteMsg {
+        let mut e = make_event(id);
+        e.fingerprint = Some(format!("{id}_fp"));
+        WriteMsg::Event(e)
+    }
+
+    /// Runs the writer pipeline over a prefilled channel whose sender stays open, so only an empty queue ends the drain; returns the bytes still reserved.
+    async fn run_writer_over(pool: &DbPool, msgs: Vec<WriteMsg>, batch_cap: usize) -> usize {
+        let (tx, rx) = tokio::sync::mpsc::channel::<WriteMsg>(msgs.len().max(1));
+        let queued = AtomicUsize::new(batch_bytes(&msgs));
+        for m in msgs {
+            tx.try_send(m).unwrap_or_else(|_| panic!("prefill fits"));
+        }
+        let stats = test_stats();
+        let token = tokio_util::sync::CancellationToken::new();
+        let run = async {
+            #[cfg(all(feature = "sqlite", not(feature = "postgres")))]
+            writer_loop(pool, rx, None, &stats, &queued, &token, batch_cap).await;
+            #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+            {
+                let (agg_tx, agg_rx) = tokio::sync::mpsc::channel::<Accumulators>(256);
+                insert_worker_loop(pool, rx, agg_tx, &stats, &queued, &token, batch_cap).await;
+                aggregation_loop(pool, agg_rx, None).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            .await
+            .expect("writer must stop once the queue is empty");
+        drop(tx);
+        queued.load(Ordering::Relaxed)
+    }
+
+    async fn count_events(pool: &DbPool, ids: &[&str]) -> i64 {
+        let mut n = 0;
+        for id in ids {
+            if db::get_event(pool, id).await.unwrap().is_some() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    async fn issue_count(pool: &DbPool, fingerprint: &str) -> i64 {
+        let row: (i64,) = sqlx::query_as(db::sql!(
+            "SELECT COUNT(*) FROM issues WHERE fingerprint = ?1"
+        ))
+        .bind(fingerprint)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        row.0
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn events_queued_after_the_sentinel_are_flushed() {
+        let pool = test_pool().await;
+        let msgs = vec![
+            drain_event("drain_a"),
+            WriteMsg::Shutdown,
+            drain_event("drain_b"),
+            drain_event("drain_c"),
+        ];
+        let left = run_writer_over(&pool, msgs, 2).await;
+
+        assert_eq!(
+            count_events(&pool, &["drain_a", "drain_b", "drain_c"]).await,
+            3
+        );
+        assert_eq!(
+            issue_count(&pool, "drain_b_fp").await,
+            1,
+            "the final aggregation flush must cover drained events"
+        );
+        assert_eq!(left, 0, "drained messages must release their bytes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sentinel_first_still_drains() {
+        let pool = test_pool().await;
+        let msgs = vec![
+            WriteMsg::Shutdown,
+            drain_event("first_a"),
+            WriteMsg::Shutdown,
+            drain_event("first_b"),
+        ];
+        let left = run_writer_over(&pool, msgs, BATCH_SIZE).await;
+
+        assert_eq!(count_events(&pool, &["first_a", "first_b"]).await, 2);
+        assert_eq!(issue_count(&pool, "first_b_fp").await, 1);
+        assert_eq!(left, 0);
     }
 
     // --- postgres split pipeline ---
@@ -2530,25 +2814,27 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pg_poisoned_delta_is_dropped_after_the_window() {
         let pool = test_pool().await;
-        // Past the parse-time clamp, so the second upsert overflows BIGINT.
-        let key = (
-            1u64,
-            1_699_999_200i64,
-            "pg_giveup".to_string(),
-            "sample_rate".to_string(),
-        );
-        let seed = |acc: &mut Accumulators| {
-            acc.client_report_outcomes
-                .insert(key.clone(), i64::MAX as u64);
-        };
 
+        let mut first = make_event("pg_giveup_1");
+        first.fingerprint = Some("pg_giveup_poison".to_string());
+        assert!(insert_event(&pool, &first).await.unwrap());
         let mut acc = Accumulators::new();
-        seed(&mut acc);
+        acc.accumulate(&first);
         flush_aggregation(&pool, &mut acc, None)
             .await
-            .expect("first flush fits in BIGINT");
+            .expect("first flush creates the issue");
 
-        seed(&mut acc);
+        // `issues.event_count` adds unsaturated, so the next delta overflows BIGINT.
+        sqlx::query("UPDATE issues SET event_count = $1 WHERE fingerprint = 'pg_giveup_poison'")
+            .bind(i64::MAX)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut second = make_event("pg_giveup_2");
+        second.fingerprint = Some("pg_giveup_poison".to_string());
+        assert!(insert_event(&pool, &second).await.unwrap());
+        acc.accumulate(&second);
         let err = flush_aggregation(&pool, &mut acc, None)
             .await
             .expect_err("second flush overflows BIGINT");
@@ -2574,12 +2860,11 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(issue.0, 1);
-        let stored: (i64,) = sqlx::query_as(
-            "SELECT quantity FROM client_report_outcomes WHERE category = 'pg_giveup'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let stored: (i64,) =
+            sqlx::query_as("SELECT event_count FROM issues WHERE fingerprint = 'pg_giveup_poison'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(stored.0, i64::MAX, "the rejected delta never landed");
     }
 

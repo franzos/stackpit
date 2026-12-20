@@ -169,7 +169,7 @@ fn compute_fingerprint_inner(project_id: u64, json: &Value) -> Option<String> {
         .get("exception")
         .and_then(|e| e.get("values"))
         .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| arr.last())
     {
         let exc_type = exc.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let exc_value = crate::ingest::lenient::lenient_field(exc, "value").unwrap_or_default();
@@ -308,18 +308,22 @@ mod tests {
     }
 
     #[test]
-    fn chained_exceptions_uses_first() {
+    fn chained_exceptions_use_the_last() {
         let payload = br#"{"exception":{"values":[
             {"type":"ValueError","value":"bad value"},
             {"type":"RuntimeError","value":"runtime issue"}
         ]}}"#;
         let fp = compute_fingerprint(1, &ItemType::Event, payload).unwrap();
 
-        // Only the first exception in the chain drives grouping.
-        let payload_single =
-            br#"{"exception":{"values":[{"type":"ValueError","value":"bad value"}]}}"#;
-        let fp_single = compute_fingerprint(1, &ItemType::Event, payload_single).unwrap();
-        assert_eq!(fp, fp_single);
+        // Values are oldest to newest; the last one is the exception raised.
+        let runtime =
+            br#"{"exception":{"values":[{"type":"RuntimeError","value":"runtime issue"}]}}"#;
+        let value = br#"{"exception":{"values":[{"type":"ValueError","value":"bad value"}]}}"#;
+        assert_eq!(
+            fp,
+            compute_fingerprint(1, &ItemType::Event, runtime).unwrap()
+        );
+        assert_ne!(fp, compute_fingerprint(1, &ItemType::Event, value).unwrap());
     }
 
     #[test]

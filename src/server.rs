@@ -291,8 +291,8 @@ pub async fn run(config: Config, ingest_only: bool) -> Result<()> {
 
     // Writer-side pools. SQLite: one single-connection pool per subsystem so a
     // slow background task can't head-of-line-block the writer on the lone write
-    // connection. Postgres: real write concurrency, so a shared foreground pool
-    // plus a small background pool is enough.
+    // connection. Postgres: one shared foreground pool of four connections plus
+    // a small background pool.
     #[cfg(all(feature = "sqlite", not(feature = "postgres")))]
     let (writer_pool, bg_writer_pool, auth_pool, sourcemap_pool, mcp_writer_pool) = (
         db::create_writer_pool(&db_url).await?,
@@ -311,7 +311,7 @@ pub async fn run(config: Config, ingest_only: bool) -> Result<()> {
 
     let ingest_stats = Arc::new(IngestStats::new());
 
-    // Admin direct-writes reuse the actor's pool (same SQLite write connection).
+    // Admin direct-writes reuse the actor's pool (on SQLite, its single write connection).
     let admin_writer_pool = writer_pool.clone();
 
     // SQLite is single-writer by nature: one ingest task on the shared write pool.

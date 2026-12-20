@@ -64,10 +64,10 @@ tower-http = { version = "0.7", features = ["compression-br", "compression-gzip"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-zstd = "0.13"
+zstd = "0.14"
 dashmap = "6"
 ipnet = "2"
-lru = "0.18"
+lru = "0.19"
 parking_lot = "0.12"
 arc-swap = "1"
 # Commercial license verification (src/commercial/): the OPLB/CBOR wire-format
@@ -115,8 +115,8 @@ unic-langid = { version = "0.9", features = ["macros"] }
 # Pinned to 0.13: 0.14 moved to unic-langid 0.10, whose LanguageIdentifier is a
 # different type from the one fluent-templates (unic-langid 0.9) hands us.
 fluent-langneg = "0.13"
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 
 [dev-dependencies]
 # loopback http only — no TLS feature needed.

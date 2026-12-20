@@ -482,11 +482,6 @@ pub(super) fn failure(err: &ToolError) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(err.message())])
 }
 
-/// The one argument mistake no input schema can describe.
-pub(super) fn non_object_arguments() -> ToolError {
-    ToolError::Invalid("arguments must be a JSON object".to_string())
-}
-
 // Shared argument handling
 
 fn project_target(args: &Value) -> Result<Target, ToolError> {

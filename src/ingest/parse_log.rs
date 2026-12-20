@@ -57,9 +57,11 @@ pub(crate) fn extract_log_timestamp(v: &serde_json::Value) -> Option<i64> {
                 Some(f as i64)
             }
         } else {
-            ts.as_str()
-                .and_then(|s| s.parse::<f64>().ok())
-                .map(|f| f as i64)
+            crate::ingest::envelope::timestamp_from_value(ts).or_else(|| {
+                ts.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .map(|f| f as i64)
+            })
         }
     })
 }
@@ -141,6 +143,33 @@ pub(crate) fn compress_log_bytes(json_bytes: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::ingest::text::MAX_TEXT_CHARS;
+
+    #[test]
+    fn log_timestamp_units_are_unchanged() {
+        let cases = [
+            (serde_json::json!(1_700_000_000), 1_700_000_000),
+            (serde_json::json!(1_700_000_000.5), 1_700_000_000),
+            (serde_json::json!(1_700_000_000_123_i64), 1_700_000_000),
+            (serde_json::json!(1_700_000_000_123_456_i64), 1_700_000_000),
+            (
+                serde_json::json!(1_700_000_000_123_456_789_i64),
+                1_700_000_000,
+            ),
+            (serde_json::json!("1700000000"), 1_700_000_000),
+            (serde_json::json!("1700000000.5"), 1_700_000_000),
+            // Numeric strings take no unit ladder.
+            (serde_json::json!("1700000000123"), 1_700_000_000_123),
+            (serde_json::json!("1700000000123456"), 1_700_000_000_123_456),
+            (
+                serde_json::json!("1700000000123456789"),
+                1_700_000_000_123_456_768,
+            ),
+        ];
+        for (ts, want) in cases {
+            let v = serde_json::json!({ "timestamp": ts });
+            assert_eq!(extract_log_timestamp(&v), Some(want), "{ts}");
+        }
+    }
 
     #[test]
     fn log_text_and_ids_are_sanitized() {

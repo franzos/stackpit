@@ -6,6 +6,52 @@ use sqlx::Row;
 use crate::db::sql;
 use crate::db::DbPool;
 
+/// Rejected digest or alert-rule input; the message is safe to show the user.
+#[derive(Debug)]
+pub struct InvalidInput(pub String);
+
+impl std::fmt::Display for InvalidInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidInput {}
+
+const DIGEST_INTERVAL_SECS: std::ops::RangeInclusive<i64> = 300..=31_536_000;
+const ALERT_WINDOW_SECS: std::ops::RangeInclusive<i64> = 60..=2_592_000;
+const MAX_ALERT_RULES_PER_ORG: i64 = 200;
+
+fn check_range(field: &str, value: i64, range: &std::ops::RangeInclusive<i64>) -> Result<()> {
+    if range.contains(&value) {
+        Ok(())
+    } else {
+        Err(InvalidInput(format!(
+            "{field} must be between {} and {}",
+            range.start(),
+            range.end()
+        ))
+        .into())
+    }
+}
+
+fn check_alert_rule_fields(
+    threshold_count: Option<i64>,
+    window_secs: Option<i64>,
+    cooldown_secs: i64,
+) -> Result<()> {
+    if let Some(w) = window_secs {
+        check_range("window_secs", w, &ALERT_WINDOW_SECS)?;
+    }
+    if threshold_count.is_some_and(|t| t < 1) {
+        return Err(InvalidInput("threshold_count must be at least 1".into()).into());
+    }
+    if cooldown_secs < 0 {
+        return Err(InvalidInput("cooldown_secs must not be negative".into()).into());
+    }
+    Ok(())
+}
+
 pub struct AlertRule {
     pub id: i64,
     pub project_id: Option<u64>,
@@ -43,6 +89,18 @@ pub async fn create_alert_rule(
     window_secs: Option<i64>,
     cooldown_secs: i64,
 ) -> Result<i64> {
+    check_alert_rule_fields(threshold_count, window_secs, cooldown_secs)?;
+    // Count-then-insert: concurrent creates can overshoot the cap slightly.
+    let count: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM alert_rules WHERE org_id = ?1"))
+        .bind(org_id)
+        .fetch_one(pool)
+        .await?;
+    if count >= MAX_ALERT_RULES_PER_ORG {
+        return Err(InvalidInput(format!(
+            "an organization can have at most {MAX_ALERT_RULES_PER_ORG} alert rules"
+        ))
+        .into());
+    }
     #[cfg(feature = "sqlite")]
     {
         let result = sqlx::query(sql!(
@@ -88,6 +146,7 @@ pub async fn update_alert_rule(
     cooldown_secs: i64,
     enabled: bool,
 ) -> Result<u64> {
+    check_alert_rule_fields(threshold_count, window_secs, cooldown_secs)?;
     let result = sqlx::query(sql!(
         "UPDATE alert_rules SET threshold_count = ?1, window_secs = ?2, cooldown_secs = ?3, enabled = ?4 WHERE id = ?5 AND org_id = ?6"
     ))
@@ -247,6 +306,7 @@ pub async fn create_digest_schedule(
     project_id: Option<u64>,
     interval_secs: i64,
 ) -> Result<i64> {
+    check_range("interval_secs", interval_secs, &DIGEST_INTERVAL_SECS)?;
     #[cfg(feature = "sqlite")]
     {
         let result = sqlx::query(sql!(
@@ -280,6 +340,7 @@ pub async fn update_digest_schedule(
     interval_secs: i64,
     enabled: bool,
 ) -> Result<u64> {
+    check_range("interval_secs", interval_secs, &DIGEST_INTERVAL_SECS)?;
     let result = sqlx::query(sql!(
         "UPDATE digest_schedules SET interval_secs = ?1, enabled = ?2 WHERE id = ?3 AND org_id = ?4"
     ))
@@ -335,7 +396,7 @@ pub async fn list_due_digests(pool: &DbPool, now: i64) -> Result<Vec<DigestSched
     let rows = sqlx::query(sql!(
         "SELECT id, org_id, project_id, interval_secs, last_sent, enabled, created_at
          FROM digest_schedules
-         WHERE enabled = TRUE AND (last_sent + interval_secs) <= ?1"
+         WHERE enabled = TRUE AND interval_secs <= ?1 - last_sent"
     ))
     .bind(now)
     .fetch_all(pool)
@@ -636,6 +697,179 @@ mod tests {
         // due again after interval
         let due = list_due_digests(&pool, now + 3601).await.unwrap();
         assert_eq!(due.len(), 1);
+    }
+
+    fn is_invalid_input<T: std::fmt::Debug>(r: &Result<T>) -> bool {
+        matches!(r, Err(e) if e.downcast_ref::<InvalidInput>().is_some())
+    }
+
+    async fn insert_org(pool: &DbPool, slug: &str) -> i64 {
+        sqlx::query(sql!(
+            "INSERT INTO organizations (slug, name) VALUES (?1, 'T')"
+        ))
+        .bind(slug)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sql!("SELECT org_id FROM organizations WHERE slug = ?1"))
+            .bind(slug)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            .get("org_id")
+    }
+
+    #[tokio::test]
+    async fn digest_interval_outside_bounds_is_rejected() {
+        let pool = open_test_db().await;
+        let id = create_digest_schedule(&pool, 1, None, 3600).await.unwrap();
+
+        for bad in [0, -1, 299, 31_536_001, i64::MAX, i64::MIN] {
+            let created = create_digest_schedule(&pool, 1, None, bad).await;
+            assert!(is_invalid_input(&created), "create accepted {bad}");
+            let updated = update_digest_schedule(&pool, id, 1, bad, true).await;
+            assert!(is_invalid_input(&updated), "update accepted {bad}");
+        }
+        assert_eq!(
+            get_digest_schedule(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .interval_secs,
+            3600
+        );
+        assert_eq!(
+            list_digest_schedules(&pool, Some(1)).await.unwrap().len(),
+            1
+        );
+
+        for good in [300, 31_536_000] {
+            create_digest_schedule(&pool, 1, None, good).await.unwrap();
+            assert_eq!(
+                update_digest_schedule(&pool, id, 1, good, true)
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn due_digests_survive_a_stored_i64_max_interval() {
+        let pool = open_test_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let huge = create_digest_schedule(&pool, 1, None, 3600).await.unwrap();
+        let normal = create_digest_schedule(&pool, 1, None, 3600).await.unwrap();
+        sqlx::query(sql!(
+            "UPDATE digest_schedules SET interval_secs = ?1, last_sent = 1 WHERE id = ?2"
+        ))
+        .bind(i64::MAX)
+        .bind(huge)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let due = list_due_digests(&pool, now).await.unwrap();
+        let ids: Vec<i64> = due.iter().map(|d| d.id).collect();
+        assert_eq!(ids, vec![normal]);
+    }
+
+    #[tokio::test]
+    async fn alert_rule_fields_are_bounded() {
+        let pool = open_test_db().await;
+        let id = create_alert_rule(&pool, 1, None, None, "threshold", Some(5), Some(60), 60)
+            .await
+            .unwrap();
+
+        // (threshold_count, window_secs, cooldown_secs)
+        let bad: [(Option<i64>, Option<i64>, i64); 10] = [
+            (Some(5), Some(59), 60),
+            (Some(5), Some(0), 60),
+            (Some(5), Some(2_592_001), 60),
+            (Some(5), Some(i64::MAX), 60),
+            (Some(5), Some(i64::MIN), 60),
+            (Some(0), Some(60), 60),
+            (Some(-1), Some(60), 60),
+            (Some(i64::MIN), Some(60), 60),
+            (Some(5), Some(60), -1),
+            (Some(5), Some(60), i64::MIN),
+        ];
+        for (t, w, c) in bad {
+            let created = create_alert_rule(&pool, 1, None, None, "threshold", t, w, c).await;
+            assert!(
+                is_invalid_input(&created),
+                "create accepted {t:?} {w:?} {c}"
+            );
+            let updated = update_alert_rule(&pool, id, 1, t, w, c, true).await;
+            assert!(
+                is_invalid_input(&updated),
+                "update accepted {t:?} {w:?} {c}"
+            );
+        }
+        let rule = get_alert_rule(&pool, id).await.unwrap().unwrap();
+        assert_eq!(
+            (rule.threshold_count, rule.window_secs, rule.cooldown_secs),
+            (Some(5), Some(60), 60)
+        );
+        assert_eq!(
+            list_alert_rules(&pool, None, Some(1)).await.unwrap().len(),
+            1
+        );
+
+        let good: [(Option<i64>, Option<i64>, i64); 5] = [
+            (Some(1), Some(60), 0),
+            (Some(i64::MAX), Some(2_592_000), i64::MAX),
+            (None, None, 0),
+            (Some(1), None, 3600),
+            (None, Some(3600), 3600),
+        ];
+        for (t, w, c) in good {
+            create_alert_rule(&pool, 1, None, None, "threshold", t, w, c)
+                .await
+                .unwrap();
+            assert_eq!(
+                update_alert_rule(&pool, id, 1, t, w, c, true)
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn alert_rules_are_capped_per_org() {
+        let pool = open_test_db().await;
+        let org_a = insert_org(&pool, "cap-org-a").await;
+        let org_b = insert_org(&pool, "cap-org-b").await;
+
+        let mut first = 0;
+        for i in 0..200 {
+            let id = create_alert_rule(&pool, org_a, None, None, "threshold", Some(1), Some(60), 0)
+                .await
+                .unwrap();
+            if i == 0 {
+                first = id;
+            }
+        }
+        let over =
+            create_alert_rule(&pool, org_a, None, None, "threshold", Some(1), Some(60), 0).await;
+        assert!(is_invalid_input(&over), "201st rule accepted");
+        assert_eq!(
+            list_alert_rules(&pool, None, Some(org_a))
+                .await
+                .unwrap()
+                .len(),
+            200
+        );
+
+        create_alert_rule(&pool, org_b, None, None, "threshold", Some(1), Some(60), 0)
+            .await
+            .unwrap();
+
+        delete_alert_rule(&pool, first, org_a).await.unwrap();
+        create_alert_rule(&pool, org_a, None, None, "threshold", Some(1), Some(60), 0)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

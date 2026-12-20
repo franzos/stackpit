@@ -35,8 +35,17 @@ pub use types::*;
 // by value, so the type needs a reachable public path.
 pub use crate::domain::IssueStatus;
 
+/// Case-insensitive `LIKE` operator for user search terms. SQLite's `LIKE` folds
+/// ASCII case only.
+#[cfg(all(feature = "sqlite", not(feature = "postgres")))]
+pub(crate) const LIKE_CI: &str = " LIKE ";
+/// Case-insensitive `LIKE` operator for user search terms.
+#[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+pub(crate) const LIKE_CI: &str = " ILIKE ";
+
 /// Wrap a search term as a `%term%` LIKE pattern, escaping the LIKE
-/// metacharacters with `\`. Callers must keep the matching `ESCAPE '\\'` clause.
+/// metacharacters with `\`. Callers must keep the matching `ESCAPE '\\'` clause
+/// and compare with [`LIKE_CI`].
 pub(crate) fn like_contains(needle: &str) -> String {
     let escaped = needle
         .replace('\\', "\\\\")

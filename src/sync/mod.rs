@@ -98,7 +98,9 @@ async fn sync_project_metadata(
                         key.is_active,
                     )
                     .await?;
-                    synced += 1;
+                    if key.is_active {
+                        synced += 1;
+                    }
                 }
                 if synced > 0 {
                     println!("  [{}] {} key(s) synced", project.slug, synced);

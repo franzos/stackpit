@@ -94,7 +94,8 @@ fn push_issue_filter_conditions(
         qb.push_bind(status.as_str());
     }
     if let Some(ref query) = filter.query {
-        qb.push(" AND title LIKE ");
+        qb.push(" AND title");
+        qb.push(super::LIKE_CI);
         qb.push_bind(super::like_contains(query));
         qb.push(" ESCAPE '\\'");
     }
@@ -588,6 +589,31 @@ mod tests {
         let result = list_issues(&pool, 1, &filter, &page, None).await.unwrap();
         assert_eq!(result.total, 1);
         assert_eq!(result.items[0].fingerprint, "fp1");
+    }
+
+    #[tokio::test]
+    async fn list_issues_query_is_case_insensitive() {
+        let pool = open_test_db().await;
+        insert_test_issue(
+            &pool,
+            "fp1",
+            1,
+            Some("NullPointerException in handler"),
+            Some("error"),
+            100,
+            200,
+            5,
+            "unresolved",
+        )
+        .await;
+
+        let filter = IssueFilter {
+            query: Some("nullpointerEXCEPTION".to_string()),
+            ..Default::default()
+        };
+        let page = Page::new(None, None);
+        let result = list_issues(&pool, 1, &filter, &page, None).await.unwrap();
+        assert_eq!(result.total, 1);
     }
 
     // An issue qualifies if *any* of its events landed in that environment.

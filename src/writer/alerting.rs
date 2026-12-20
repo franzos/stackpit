@@ -170,12 +170,18 @@ pub(super) async fn check_threshold_alerts(
             }
             qb.push(")");
 
-            if let Ok(rows) = qb.build().fetch_all(pool).await {
-                for row in &rows {
-                    cooldowns.insert(
-                        (row.get("alert_rule_id"), row.get("fingerprint")),
-                        row.get("last_triggered"),
-                    );
+            match qb.build().fetch_all(pool).await {
+                Ok(rows) => {
+                    for row in &rows {
+                        cooldowns.insert(
+                            (row.get("alert_rule_id"), row.get("fingerprint")),
+                            row.get("last_triggered"),
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("threshold alert: failed to read cooldown state: {e}");
+                    return;
                 }
             }
         }
@@ -288,6 +294,7 @@ pub(super) async fn check_threshold_alerts(
                     "threshold alert: failed to update cooldown state for rule {}: {e}",
                     rule.id
                 );
+                continue;
             }
 
             pending.push(crate::notify::NotificationEvent {
@@ -469,5 +476,82 @@ mod tests {
         check_threshold_alerts(&pool, &candidates, &mut pending).await;
 
         assert_eq!(pending.len(), 1, "rule must fire for own-org candidate");
+    }
+
+    /// An org with one project, a threshold-1 rule, and one recent event for `fp`.
+    #[cfg(all(feature = "sqlite", not(feature = "postgres")))]
+    async fn firing_setup(pool: &crate::db::DbPool, slug: &str, pid: i64, fp: &str) {
+        let now = chrono::Utc::now().timestamp();
+        let org = setup_org(pool, slug).await;
+        setup_project(pool, pid, org).await;
+        create_alert_rule(
+            pool,
+            org,
+            None,
+            None,
+            "threshold",
+            Some(1),
+            Some(3600),
+            3600,
+        )
+        .await
+        .unwrap();
+        insert_test_event(
+            pool,
+            &format!("{fp}-e1"),
+            pid,
+            now - 10,
+            Some(fp),
+            None,
+            None,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "sqlite", not(feature = "postgres")))]
+    fn candidate(fp: &str, pid: u64) -> Vec<ThresholdCandidate> {
+        vec![ThresholdCandidate {
+            fingerprint: fp.to_string(),
+            project_id: pid,
+            title: None,
+            level: None,
+            environments: Vec::new(),
+        }]
+    }
+
+    #[cfg(all(feature = "sqlite", not(feature = "postgres")))]
+    #[tokio::test]
+    async fn cooldown_read_failure_skips_the_check() {
+        let pool = crate::db::open_test_pool().await;
+        firing_setup(&pool, "thr-cd-read", 9701, "fp-cd-read").await;
+        sqlx::query("DROP TABLE alert_state")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut pending = Vec::new();
+        check_threshold_alerts(&pool, &candidate("fp-cd-read", 9701), &mut pending).await;
+        assert!(pending.is_empty(), "an unknown cooldown must not fire");
+    }
+
+    #[cfg(all(feature = "sqlite", not(feature = "postgres")))]
+    #[tokio::test]
+    async fn state_write_failure_skips_the_notification() {
+        let pool = crate::db::open_test_pool().await;
+        firing_setup(&pool, "thr-cd-write", 9702, "fp-cd-write").await;
+        sqlx::query(
+            "CREATE TRIGGER alert_state_reject BEFORE INSERT ON alert_state
+             BEGIN SELECT RAISE(ABORT, 'rejected'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut pending = Vec::new();
+        check_threshold_alerts(&pool, &candidate("fp-cd-write", 9702), &mut pending).await;
+        assert!(
+            pending.is_empty(),
+            "a notification without a recorded cooldown must not fire"
+        );
     }
 }

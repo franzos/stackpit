@@ -964,12 +964,17 @@ pub async fn rename_org_slug(pool: &DbPool, org_id: i64, requested: &str) -> Res
         return Ok(RenameOutcome::Renamed);
     }
 
-    sqlx::query(sql!("UPDATE organizations SET slug = ?1 WHERE org_id = ?2"))
+    let updated = sqlx::query(sql!("UPDATE organizations SET slug = ?1 WHERE org_id = ?2"))
         .bind(&slug)
         .bind(org_id)
         .execute(pool)
-        .await?;
-    Ok(RenameOutcome::Renamed)
+        .await;
+    match updated {
+        Ok(_) => Ok(RenameOutcome::Renamed),
+        // A concurrent rename can claim the slug between the check above and this update.
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Ok(RenameOutcome::Taken),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Orgs the licence's `max_orgs` counts: everything except the system org and
@@ -1197,6 +1202,33 @@ mod tests {
             RenameOutcome::Taken
         );
         assert_eq!(get_org(&pool, org_id).await.unwrap().unwrap().slug, "mine");
+    }
+
+    #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+    #[tokio::test]
+    async fn concurrent_rename_to_same_slug_reports_taken() {
+        let pool = crate::db::open_test_pool().await;
+        let mut org_ids = Vec::new();
+        for i in 0..8 {
+            org_ids.push(insert_native_org(&pool, &format!("race-{i}")).await);
+        }
+
+        let results = futures::future::join_all(
+            org_ids
+                .iter()
+                .map(|&id| rename_org_slug(&pool, id, "contested")),
+        )
+        .await;
+
+        let renamed = results
+            .iter()
+            .filter(|r| matches!(r, Ok(RenameOutcome::Renamed)))
+            .count();
+        let taken = results
+            .iter()
+            .filter(|r| matches!(r, Ok(RenameOutcome::Taken)))
+            .count();
+        assert_eq!((renamed, taken), (1, 7), "results: {results:?}");
     }
 
     #[tokio::test]

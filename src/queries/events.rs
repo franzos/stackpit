@@ -74,7 +74,8 @@ fn push_event_filter_conditions(
         if as_trace.is_some() {
             qb.push("(");
         }
-        qb.push("events.title LIKE ");
+        qb.push("events.title");
+        qb.push(super::LIKE_CI);
         qb.push_bind(super::like_contains(query));
         qb.push(" ESCAPE '\\'");
         if let Some(ref trace_id) = as_trace {
@@ -443,7 +444,8 @@ fn push_issue_filter_on_events(qb: &mut sqlx::QueryBuilder<crate::db::Db>, filte
         qb.push_bind(level.as_str());
     }
     if let Some(ref query) = filter.query {
-        qb.push(" AND title LIKE ");
+        qb.push(" AND title");
+        qb.push(super::LIKE_CI);
         qb.push_bind(super::like_contains(query));
         qb.push(" ESCAPE '\\'");
     }
@@ -1455,6 +1457,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got.total, 2, "a word search still only reads the title");
+    }
+
+    #[tokio::test]
+    async fn title_search_is_case_insensitive() {
+        let pool = open_test_db().await;
+        let now = chrono::Utc::now().timestamp();
+        insert_test_event(
+            &pool,
+            "ci1",
+            1,
+            now - 60,
+            Some("fp-ci"),
+            Some("error"),
+            Some("Connection Reset"),
+        )
+        .await;
+
+        let filter = EventFilter {
+            query: Some("connection RESET".to_string()),
+            ..Default::default()
+        };
+        let page = Page::new(None, None);
+        let got = list_all_events(&pool, &filter, &page, None).await.unwrap();
+        assert_eq!(got.total, 1);
+
+        let filter = IssueFilter {
+            query: Some("connection RESET".to_string()),
+            ..Default::default()
+        };
+        let buckets = project_event_histogram(&pool, 1, &filter, "24h")
+            .await
+            .unwrap();
+        assert_eq!(buckets.iter().map(|(_, c)| c).sum::<f32>(), 1.0);
     }
 
     // The lookup only redirects when it is unambiguous: a prefix shared by two

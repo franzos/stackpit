@@ -358,15 +358,16 @@ impl StorableEvent {
         synthetic.chain(sdk).take(MAX_TAGS_PER_EVENT)
     }
 
-    /// Whether the stored payload is worth compressing. Metrics, and logs whose
-    /// entries were pre-extracted at parse time, re-derive their rows from the
-    /// raw payload at flush and never persist the compressed form, so
-    /// compressing it only to decompress it again is wasted work.
+    /// Whether the stored payload is worth compressing. Metrics re-derive their
+    /// rows from the raw payload at flush, and logs and spans with fields
+    /// pre-extracted at parse time don't read it at all, so compressing either
+    /// is wasted work.
     pub fn should_compress_payload(&self) -> bool {
         match self.item_type.storage_bucket() {
             StorageBucket::Metrics => false,
             StorageBucket::Logs => self.log_entries.is_none(),
-            StorageBucket::Events | StorageBucket::Spans => true,
+            StorageBucket::Spans => self.span_fields.is_none(),
+            StorageBucket::Events => true,
         }
     }
 
@@ -457,6 +458,49 @@ mod tests {
         ("span", ItemType::Span),
         ("metric", ItemType::Metric),
     ];
+
+    fn extracted(item_type: ItemType, payload: &[u8]) -> StorableEvent {
+        let mut event =
+            StorableEvent::new(String::new(), item_type, payload.to_vec(), 1, "k".into());
+        crate::ingest::envelope::extract_fields_for_test(payload, &item_type, &mut event);
+        event
+    }
+
+    #[test]
+    fn span_with_fields_is_not_compressed() {
+        let payload = br#"{"span_id":"a1b2c3d4e5f60718","op":"db"}"#;
+        let raw = StorableEvent::new(
+            String::new(),
+            ItemType::Span,
+            payload.to_vec(),
+            1,
+            "k".into(),
+        );
+        assert!(raw.should_compress_payload());
+
+        let event = extracted(ItemType::Span, payload);
+        assert!(event.span_fields.is_some());
+        assert!(!event.should_compress_payload());
+    }
+
+    #[test]
+    fn queued_bytes_counts_log_entries_once() {
+        for payload in [
+            br#"{"items":[{"body":"first"},{"body":"second"}]}"#.as_slice(),
+            br#"{"body":"only","level":"info"}"#.as_slice(),
+        ] {
+            let event = extracted(ItemType::Log, payload);
+            let entries: usize = event
+                .log_entries
+                .as_ref()
+                .expect("entries extracted")
+                .iter()
+                .map(|e| e.payload.len())
+                .sum();
+            assert!(entries > 0);
+            assert_eq!(event.queued_bytes(), entries);
+        }
+    }
 
     #[test]
     fn issue_tags_put_columns_first_and_drop_sdk_duplicates() {

@@ -116,6 +116,15 @@ pub(crate) const MIN_FN: &str = "LEAST";
 #[cfg(not(feature = "sqlite"))]
 pub(crate) const MAX_FN: &str = "GREATEST";
 
+/// Upsert addition `table.col + excluded.col` that stops at `i64::MAX` instead of
+/// overflowing. Assumes `excluded.col` is non-negative.
+pub(crate) fn sat_add(table: &str, col: &str) -> String {
+    format!(
+        "CASE WHEN {table}.{col} > 9223372036854775807 - excluded.{col} \
+         THEN 9223372036854775807 ELSE {table}.{col} + excluded.{col} END"
+    )
+}
+
 #[cfg(feature = "postgres")]
 pub use pool::create_bg_pool;
 #[cfg(feature = "postgres")]

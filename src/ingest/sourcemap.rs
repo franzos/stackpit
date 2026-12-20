@@ -45,6 +45,35 @@ impl std::fmt::Display for BundleTooLarge {
 
 impl std::error::Error for BundleTooLarge {}
 
+/// The assembled bundle does not hash to the checksum the client sent.
+#[derive(Debug)]
+pub struct ChecksumMismatch;
+
+impl std::fmt::Display for ChecksumMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("bundle checksum mismatch")
+    }
+}
+
+impl std::error::Error for ChecksumMismatch {}
+
+/// The assembled bundle could not be parsed.
+#[derive(Debug)]
+pub struct BadBundle(pub String);
+
+impl std::fmt::Display for BadBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid artifact bundle: {}", self.0)
+    }
+}
+
+impl std::error::Error for BadBundle {}
+
+pub fn sha1_hex(data: &[u8]) -> String {
+    use sha1::Digest;
+    hex::encode(sha1::Sha1::digest(data))
+}
+
 // Types
 
 pub struct SourcemapEntry {
@@ -65,11 +94,20 @@ pub struct ResolvedFrame {
 
 // Artifact bundle parsing
 
-/// Parse sourcemap bundle (ZIP) offloaded to blocking task.
-pub async fn parse_artifact_bundle(zip_data: Vec<u8>) -> Result<Vec<SourcemapEntry>> {
-    tokio::task::spawn_blocking(move || parse_artifact_bundle_sync(&zip_data))
-        .await
-        .context("sourcemap bundle parse task join failed")?
+/// Verify and parse a sourcemap bundle (ZIP) on a blocking task. Fails with
+/// [`ChecksumMismatch`] or [`BadBundle`] for client errors.
+pub async fn parse_artifact_bundle(
+    zip_data: Vec<u8>,
+    expected_sha1: Option<String>,
+) -> Result<Vec<SourcemapEntry>> {
+    tokio::task::spawn_blocking(move || {
+        if expected_sha1.is_some_and(|expected| sha1_hex(&zip_data) != expected) {
+            return Err(ChecksumMismatch.into());
+        }
+        parse_artifact_bundle_sync(&zip_data).map_err(|e| BadBundle(format!("{e:#}")).into())
+    })
+    .await
+    .context("sourcemap bundle parse task join failed")?
 }
 
 pub fn parse_artifact_bundle_sync(zip_data: &[u8]) -> Result<Vec<SourcemapEntry>> {

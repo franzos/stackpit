@@ -73,7 +73,7 @@ rate_limit_global = 0             # max total notifications per 60s (0 = unlimit
 # schema, flattened in: pick ONE provider and set its credential fields.
 [email]
 enabled = true                    # false = configured but log-and-skip (nothing is sent)
-from_address = ""                 # default sender; integrations inherit it when they leave From blank (required when lock = true)
+from_address = ""                 # sender for mail on these credentials; integrations with their own token inherit it when they leave From blank (required when lock = true)
 from_name = ""                    # optional default display name
 lock = false                      # true = sender + provider come from this config; integrations only pick the recipient
 
@@ -398,8 +398,8 @@ stackpit can notify you when things go wrong. Integrations (email, Slack, webhoo
 
 Email goes through [polymail](https://github.com/franzos/polymail-rs) and supports two shapes of provider: three HTTP API providers (**Lettermint**, **Postmark**, **SendGrid**) and a generic **SMTP** relay. They differ in where their credential lives:
 
-- **API providers** authenticate with a single API token (`token` for Lettermint/Postmark, `api_key` for SendGrid). You pick the provider per integration when you add it, then drop in that provider's token and a from address; `[email]` sets the instance defaults (`provider`/credential/`from_address`/`from_name`), and an integration that reuses the instance provider inherits its token. Per-integration tokens are stored encrypted (see [Secret encryption](#secret-encryption)).
-- **SMTP** has no single token: its credential is a connection block (`host`, `port`, `tls`, `user`, `pass`). That's inherently instance-wide, so it lives once under `[email]` (with `provider = "smtp"`) rather than on each integration. An SMTP integration therefore carries no per-integration token; it just needs a from address (global or per-integration) and, per project, a recipient. The provider dropdown only offers SMTP once the instance `provider` is itself `smtp`.
+- **API providers** authenticate with a single API token (`token` for Lettermint/Postmark, `api_key` for SendGrid). You pick the provider per integration when you add it, then drop in that provider's token and a from address; `[email]` sets the instance defaults (`provider`/credential/`from_address`/`from_name`), and an integration that reuses the instance provider inherits its token. An integration's own From applies only with its own token; one that leaves the token blank sends on the instance credential with the instance `from_address`/`from_name`. Per-integration tokens are stored encrypted (see [Secret encryption](#secret-encryption)).
+- **SMTP** has no single token: its credential is a connection block (`host`, `port`, `tls`, `user`, `pass`). That's inherently instance-wide, so it lives once under `[email]` (with `provider = "smtp"`) rather than on each integration. An SMTP integration therefore carries no per-integration token and no From of its own: it sends as the instance `from_address`/`from_name`, which must be set, and needs a recipient per project. The provider dropdown only offers SMTP once the instance `provider` is itself `smtp`.
 
 For a single shared mailer, set `[email] lock = true`: the provider and sender come from `[email]`, and integrations then only choose the recipient. A locked mailer with no `from_address` refuses to start; so does a locked API provider with an empty `token`/`api_key`. (`provider = "smtp"` always carries its `host`, since it's a required field of the provider block.)
 

@@ -194,7 +194,9 @@ pub async fn list_transactions(
          WHERE project_id = ?1 AND hour_bucket >= ?2"
     );
     if query.is_some() {
-        raw.push_str(" AND transaction_name LIKE ?3 ESCAPE '\\'");
+        raw.push_str(" AND transaction_name");
+        raw.push_str(super::LIKE_CI);
+        raw.push_str("?3 ESCAPE '\\'");
     }
     let mut stmt = sqlx::query(crate::db::dyn_sql(&raw))
         .bind(project_id as i64)
@@ -1336,6 +1338,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(names(hits), vec!["enrollment.register"]);
+
+        let hits = list_transactions(&pool, 1, 0, "count", Some("get /100"))
+            .await
+            .unwrap();
+        assert_eq!(names(hits), vec!["GET /100%/report"]);
 
         let hits = list_transactions(&pool, 1, 0, "count", Some("100%"))
             .await

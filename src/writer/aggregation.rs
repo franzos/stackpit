@@ -1,4 +1,4 @@
-use crate::db::{sql, MAX_FN, MIN_FN};
+use crate::db::{sat_add, sql, MAX_FN, MIN_FN};
 use crate::queries::event_writes;
 use anyhow::Result;
 use sqlx::QueryBuilder;
@@ -496,15 +496,19 @@ async fn flush_session_aggregates(
         // A NULL sketch means "unchanged this flush": COALESCE keeps the stored one.
         builder.push(format!(
             " ON CONFLICT(project_id, release, environment, day_bucket) DO UPDATE SET \
-                 sessions_total = session_aggregates.sessions_total + excluded.sessions_total, \
-                 sessions_crashed = session_aggregates.sessions_crashed + excluded.sessions_crashed, \
-                 sessions_errored = session_aggregates.sessions_errored + excluded.sessions_errored, \
-                 sessions_abnormal = session_aggregates.sessions_abnormal + excluded.sessions_abnormal, \
+                 sessions_total = {}, \
+                 sessions_crashed = {}, \
+                 sessions_errored = {}, \
+                 sessions_abnormal = {}, \
                  has_aggregate = {MAX_FN}(session_aggregates.has_aggregate, excluded.has_aggregate), \
                  first_seen = {MIN_FN}(session_aggregates.first_seen, excluded.first_seen), \
                  last_seen = {MAX_FN}(session_aggregates.last_seen, excluded.last_seen), \
                  users_hll = COALESCE(excluded.users_hll, session_aggregates.users_hll), \
-                 users_crashed_hll = COALESCE(excluded.users_crashed_hll, session_aggregates.users_crashed_hll)"
+                 users_crashed_hll = COALESCE(excluded.users_crashed_hll, session_aggregates.users_crashed_hll)",
+            sat_add("session_aggregates", "sessions_total"),
+            sat_add("session_aggregates", "sessions_crashed"),
+            sat_add("session_aggregates", "sessions_errored"),
+            sat_add("session_aggregates", "sessions_abnormal"),
         ));
 
         builder.build().execute(&mut **tx).await?;
@@ -628,22 +632,27 @@ async fn flush_transaction_metrics(
         (a.project_id, a.name, a.hour_bucket).cmp(&(b.project_id, b.name, b.hour_bucket))
     });
 
-    // Build the "col = table.col + excluded.col" list for the 24 buckets once.
     let bucket_updates: String = (0..24)
-        .map(|i| format!("bucket_{i} = transaction_metrics.bucket_{i} + excluded.bucket_{i}"))
+        .map(|i| {
+            let col = format!("bucket_{i}");
+            format!("{col} = {}", sat_add("transaction_metrics", &col))
+        })
         .collect::<Vec<_>>()
         .join(", ");
 
     // A NULL sketch means "unchanged this flush": COALESCE keeps the stored one.
     let conflict_clause = format!(
         " ON CONFLICT(project_id, transaction_name, hour_bucket) DO UPDATE SET \
-             count = transaction_metrics.count + excluded.count, \
-             sum_duration_ms = transaction_metrics.sum_duration_ms + excluded.sum_duration_ms, \
-             failed_count = transaction_metrics.failed_count + excluded.failed_count, \
+             count = {}, \
+             sum_duration_ms = {}, \
+             failed_count = {}, \
              {bucket_updates}, \
              first_seen = {MIN_FN}(transaction_metrics.first_seen, excluded.first_seen), \
              last_seen = {MAX_FN}(transaction_metrics.last_seen, excluded.last_seen), \
-             users_hll = COALESCE(excluded.users_hll, transaction_metrics.users_hll)"
+             users_hll = COALESCE(excluded.users_hll, transaction_metrics.users_hll)",
+        sat_add("transaction_metrics", "count"),
+        sat_add("transaction_metrics", "sum_duration_ms"),
+        sat_add("transaction_metrics", "failed_count"),
     );
 
     let insert_prefix = format!(
@@ -901,6 +910,61 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_sums_saturate() {
+        let pool = crate::db::open_test_pool().await;
+        let event = |id: &str| {
+            let mut e = session_event(id, "u1", 10);
+            let b = &mut e.session_buckets[0];
+            (b.total, b.errored, b.abnormal) = (10, 10, 10);
+            e
+        };
+        flush(&pool, &[event("sat1")]).await;
+        sqlx::query(crate::db::sql!(
+            "UPDATE session_aggregates SET sessions_total = ?1, sessions_crashed = ?1, \
+             sessions_errored = ?1, sessions_abnormal = ?1 WHERE project_id = 1"
+        ))
+        .bind(i64::MAX - 5)
+        .execute(&pool)
+        .await
+        .unwrap();
+        flush(&pool, &[event("sat2")]).await;
+
+        let row: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT sessions_total, sessions_crashed, sessions_errored, sessions_abnormal \
+             FROM session_aggregates WHERE project_id = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (i64::MAX, i64::MAX, i64::MAX, i64::MAX));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transaction_sums_saturate() {
+        let pool = crate::db::open_test_pool().await;
+        let bucket = format!("bucket_{}", super::super::accumulator::duration_bucket(100));
+        flush(&pool, &[txn_event("sat1", "u1")]).await;
+        sqlx::query(crate::db::dyn_sql(&format!(
+            "UPDATE transaction_metrics SET count = ?1, sum_duration_ms = ?2, {bucket} = ?1 \
+             WHERE project_id = 1"
+        )))
+        .bind(i64::MAX)
+        .bind(i64::MAX - 5)
+        .execute(&pool)
+        .await
+        .unwrap();
+        flush(&pool, &[txn_event("sat2", "u2")]).await;
+
+        let row: (i64, i64, i64) = sqlx::query_as(crate::db::dyn_sql(&format!(
+            "SELECT count, sum_duration_ms, {bucket} FROM transaction_metrics WHERE project_id = 1"
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (i64::MAX, i64::MAX, i64::MAX));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

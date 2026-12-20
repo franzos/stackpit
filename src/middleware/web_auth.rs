@@ -44,6 +44,44 @@ fn is_public_path(path: &str) -> bool {
         || path == "/web/auth/backchannel-logout"
 }
 
+/// URI authority if present (HTTP/2, absolute-form), else every `Host` value; unparseable ones become `""`.
+fn request_hosts(req: &Request<Body>) -> Vec<String> {
+    if let Some(authority) = req.uri().authority() {
+        return vec![authority.host().to_owned()];
+    }
+    req.headers()
+        .get_all(axum::http::header::HOST)
+        .iter()
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|s| s.parse::<axum::http::uri::Authority>().ok())
+                .map(|a| a.host().to_owned())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// `host` is port-less, with IPv6 in brackets.
+fn host_allowed(host: &str, bind: &str, external_url: Option<&str>) -> bool {
+    if ["localhost", "127.0.0.1", "[::1]"]
+        .iter()
+        .any(|h| host.eq_ignore_ascii_case(h))
+    {
+        return true;
+    }
+    let bind_host = bind.parse::<std::net::SocketAddr>().ok().map(|a| match a {
+        std::net::SocketAddr::V4(v4) => v4.ip().to_string(),
+        std::net::SocketAddr::V6(v6) => format!("[{}]", v6.ip()),
+    });
+    if bind_host.is_some_and(|b| host.eq_ignore_ascii_case(&b)) {
+        return true;
+    }
+    external_url
+        .and_then(|u| url::Url::parse(u).ok())
+        .is_some_and(|u| u.host_str().is_some_and(|h| host.eq_ignore_ascii_case(h)))
+}
+
 pub async fn web_auth_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     mut req: Request<Body>,
@@ -60,6 +98,16 @@ pub async fn web_auth_middleware(
     // Defense-in-depth: pass-through only when the ack flag is true;
     // config validation already enforces loopback + ack at startup.
     if admin_token.is_none() && !oauth_configured {
+        // DNS-rebinding defence: a foreign name resolving to loopback must not get superuser.
+        let server = &state.config.server;
+        let hosts = request_hosts(&req);
+        if hosts.is_empty()
+            || !hosts
+                .iter()
+                .all(|h| host_allowed(h, &server.bind, server.external_url.as_deref()))
+        {
+            return (axum::http::StatusCode::FORBIDDEN, "forbidden host").into_response();
+        }
         if state.config.server.no_auth_loopback_acknowledged {
             // Pass-through auth still needs a CSRF token a foreign page cannot
             // guess; the per-process value is minted at boot.
@@ -393,6 +441,7 @@ mod tests {
         let submit = |body: String| {
             app.clone().oneshot(
                 Request::post("/web/projects/")
+                    .header("host", "localhost")
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(body))
                     .unwrap(),
@@ -404,6 +453,215 @@ mod tests {
 
         let minted = submit(format!("csrf_token={boot_token}")).await.unwrap();
         assert_eq!(minted.status(), StatusCode::OK);
+    }
+
+    /// A no-auth app routing `/`, `/health` and `/web/projects/` to 200, behind
+    /// the web auth middleware.
+    async fn noauth_app(configure: impl FnOnce(&mut crate::config::Config)) -> axum::Router {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let pool = crate::db::open_test_pool().await;
+        let (mut state, _chans) = crate::server::AppState::for_test(pool);
+        let mut config = crate::config::Config::default();
+        config.server.admin_token = None;
+        config.server.no_auth_loopback_acknowledged = true;
+        configure(&mut config);
+        state.config = std::sync::Arc::new(config);
+
+        axum::Router::new()
+            .route("/", get(|| async { StatusCode::OK }))
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route("/web/projects/", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                super::web_auth_middleware,
+            ))
+    }
+
+    async fn send(
+        app: &axum::Router,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+
+        let mut req = axum::http::Request::get(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        app.clone()
+            .oneshot(req.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn noauth_foreign_host_is_forbidden() {
+        use axum::http::StatusCode;
+
+        let app = noauth_app(|_| {}).await;
+        for host in [
+            "evil.example",
+            "evil.example:3000",
+            "localhost.",
+            "",
+            "user@evil.example",
+        ] {
+            let res = send(&app, "/web/projects/", &[("host", host)]).await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "host {host:?}");
+        }
+        let res = send(&app, "/web/projects/", &[("host", "evil.example")]).await;
+        assert_eq!(res.headers()["content-type"], "text/plain; charset=utf-8");
+        let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"forbidden host");
+
+        // Every Host value must be allowed, not just the first.
+        let res = send(
+            &app,
+            "/web/projects/",
+            &[("host", "localhost"), ("host", "evil.example")],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn noauth_loopback_hosts_are_allowed() {
+        use axum::http::StatusCode;
+
+        let app = noauth_app(|_| {}).await;
+        for host in [
+            "localhost",
+            "LOCALHOST:3000",
+            "127.0.0.1:3000",
+            "[::1]:3000",
+            "user@localhost:3000",
+        ] {
+            let res = send(&app, "/web/projects/", &[("host", host)]).await;
+            assert_eq!(res.status(), StatusCode::OK, "host {host:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn noauth_bind_and_external_url_hosts_are_allowed() {
+        use axum::http::StatusCode;
+
+        let app = noauth_app(|c| {
+            c.server.bind = "127.0.0.2:3000".to_string();
+            c.server.external_url = Some("http://Stackpit.Test:8080/".to_string());
+        })
+        .await;
+        for host in [
+            "127.0.0.2",
+            "127.0.0.2:9999",
+            "stackpit.test",
+            "STACKPIT.TEST:1",
+        ] {
+            let res = send(&app, "/web/projects/", &[("host", host)]).await;
+            assert_eq!(res.status(), StatusCode::OK, "host {host:?}");
+        }
+
+        let app = noauth_app(|c| c.server.bind = "[::2]:3000".to_string()).await;
+        let res = send(&app, "/web/projects/", &[("host", "[::2]:3000")]).await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // A wildcard bind allows its literal address, nothing more.
+        let app = noauth_app(|c| {
+            c.server.bind = "0.0.0.0:3000".to_string();
+            c.server.external_url = Some("not a url".to_string());
+        })
+        .await;
+        let res = send(&app, "/web/projects/", &[("host", "0.0.0.0:3000")]).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = send(&app, "/web/projects/", &[("host", "192.168.1.10:3000")]).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn noauth_missing_host_is_forbidden() {
+        use axum::http::StatusCode;
+
+        let app = noauth_app(|_| {}).await;
+        let res = send(&app, "/web/projects/", &[]).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn noauth_uri_authority_overrides_host() {
+        use axum::http::StatusCode;
+
+        let app = noauth_app(|_| {}).await;
+        let res = send(
+            &app,
+            "http://evil.example/web/projects/",
+            &[("host", "localhost")],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let res = send(
+            &app,
+            "http://localhost:3000/web/projects/",
+            &[("host", "evil.example")],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn noauth_ignores_x_forwarded_host() {
+        use axum::http::StatusCode;
+
+        let app = noauth_app(|_| {}).await;
+        for header in ["x-forwarded-host", "forwarded"] {
+            let value = if header == "forwarded" {
+                "host=localhost"
+            } else {
+                "localhost"
+            };
+            let res = send(
+                &app,
+                "/web/projects/",
+                &[("host", "evil.example"), (header, value)],
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{header}");
+        }
+    }
+
+    #[tokio::test]
+    async fn noauth_health_is_host_checked() {
+        use axum::http::StatusCode;
+
+        let app = noauth_app(|_| {}).await;
+        let res = send(&app, "/health", &[("host", "evil.example")]).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = send(&app, "/health", &[("host", "localhost")]).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn token_mode_does_not_check_host() {
+        use axum::http::StatusCode;
+
+        let app = noauth_app(|c| {
+            c.server.admin_token = Some(secrecy::SecretString::from("t".repeat(32)));
+            c.server.no_auth_loopback_acknowledged = false;
+        })
+        .await;
+        let res = send(
+            &app,
+            "/web/projects/",
+            &[
+                ("host", "evil.example"),
+                ("authorization", &format!("Bearer {}", "t".repeat(32))),
+            ],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = send(&app, "/health", &[("host", "evil.example")]).await;
+        assert_eq!(res.status(), StatusCode::OK);
     }
 
     #[tokio::test]

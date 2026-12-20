@@ -34,7 +34,8 @@ async fn fingerprints_by_filter(
         qb.push_bind(status.as_str());
     }
     if let Some(ref query) = filter.query {
-        qb.push(" AND title LIKE ");
+        qb.push(" AND title");
+        qb.push(super::LIKE_CI);
         qb.push_bind(super::like_contains(query));
         qb.push(" ESCAPE '\\'");
     }
@@ -228,7 +229,8 @@ async fn bulk_delete_events_chunked(
                     if as_trace.is_some() {
                         $qb.push("(");
                     }
-                    $qb.push("title LIKE ");
+                    $qb.push("title");
+                    $qb.push(super::LIKE_CI);
                     $qb.push_bind(super::like_contains(query));
                     $qb.push(" ESCAPE '\\'");
                     if let Some(ref trace_id) = as_trace {
@@ -577,6 +579,67 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(remaining, 2);
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_by_filter_matches_case_insensitively() {
+        let pool = open_test_db().await;
+        insert_test_event(
+            &pool,
+            "e1",
+            1,
+            100,
+            Some("fpa"),
+            Some("error"),
+            Some("Connection Reset"),
+        )
+        .await;
+        insert_test_event(
+            &pool,
+            "e2",
+            1,
+            200,
+            Some("fpb"),
+            Some("error"),
+            Some("Disk Full"),
+        )
+        .await;
+        insert_test_issue(
+            &pool,
+            "fpb",
+            1,
+            Some("Disk Full"),
+            Some("error"),
+            200,
+            200,
+            1,
+            "unresolved",
+        )
+        .await;
+
+        let events = EventFilter {
+            query: Some("connection RESET".to_string()),
+            project_id: Some(1),
+            ..Default::default()
+        };
+        let deleted = bulk_delete_events(&pool, None, Some(&events), None, None)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+
+        let issues = IssueFilter {
+            query: Some("disk FULL".to_string()),
+            ..Default::default()
+        };
+        bulk_delete_issues(&pool, None, Some(&issues), 1, None)
+            .await
+            .unwrap();
+        let issue_count: i64 = sqlx::query("SELECT COUNT(*) FROM issues")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(issue_count, 0);
     }
 
     #[tokio::test]

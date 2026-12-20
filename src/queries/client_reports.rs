@@ -4,7 +4,7 @@ use anyhow::Result;
 use sqlx::Row;
 use std::collections::HashMap;
 
-use crate::db::{sql, DbPool};
+use crate::db::{sat_add, sql, DbPool};
 use crate::ingest::text::clean_text;
 use crate::queries::types::{Page, PagedResult};
 use serde::Serialize;
@@ -31,15 +31,17 @@ pub struct ClientReportRow {
 /// Rollup key of `client_report_outcomes`: (project_id, hour_bucket, category, reason).
 pub(crate) type OutcomeKey = (u64, i64, String, String);
 
-/// Per-entry ceiling on an outcome quantity; the rollup column is BIGINT and sums
-/// with `quantity + excluded.quantity`, which Postgres rejects on overflow.
+/// Per-entry ceiling on an outcome quantity.
 pub(crate) const MAX_OUTCOME_QUANTITY: u64 = 1_000_000_000;
+
+/// Max entries read from each of `discarded_events` and `rate_limited_events`.
+const MAX_OUTCOME_ENTRIES: usize = 64;
 
 /// Max rollup rows per multi-row upsert: 5 binds per row, under SQLite's 32766.
 const OUTCOME_UPSERT_CHUNK_SIZE: usize = 6400;
 
-/// Call `f(category, reason, quantity)` for every entry of a client-report
-/// payload's `discarded_events` and `rate_limited_events`, with text cleaned and
+/// Call `f(category, reason, quantity)` for the first [`MAX_OUTCOME_ENTRIES`] entries
+/// of a client-report payload's `discarded_events` and `rate_limited_events`, with text cleaned and
 /// quantity clamped to [`MAX_OUTCOME_QUANTITY`]. Accepts zstd or raw JSON.
 pub(crate) fn for_each_outcome(bytes: &[u8], mut f: impl FnMut(String, String, u64)) {
     let decoded = zstd::decode_all(bytes).ok();
@@ -51,7 +53,7 @@ pub(crate) fn for_each_outcome(bytes: &[u8], mut f: impl FnMut(String, String, u
         let Some(arr) = json.get(field).and_then(|v| v.as_array()) else {
             continue;
         };
-        for entry in arr {
+        for entry in arr.iter().take(MAX_OUTCOME_ENTRIES) {
             let category = clean_text(
                 entry
                     .get("category")
@@ -108,10 +110,10 @@ pub(crate) async fn upsert_outcomes(
                 b.push_bind(*quantity);
             },
         );
-        builder.push(
-            " ON CONFLICT(project_id, hour_bucket, category, reason) DO UPDATE SET \
-             quantity = client_report_outcomes.quantity + excluded.quantity",
-        );
+        builder.push(format!(
+            " ON CONFLICT(project_id, hour_bucket, category, reason) DO UPDATE SET quantity = {}",
+            sat_add("client_report_outcomes", "quantity")
+        ));
         builder.build().execute(&mut **tx).await?;
     }
     Ok(())
@@ -410,6 +412,55 @@ mod tests {
         let page = Page::new(Some(0), Some(25));
         let list = list_client_reports(&pool, 1, &page, None).await.unwrap();
         assert_eq!(list.items[0].total_dropped, MAX_OUTCOME_QUANTITY);
+    }
+
+    #[test]
+    fn entries_are_capped_per_array() {
+        let entries = |reason: &str| {
+            (0..100)
+                .map(|i| serde_json::json!({"category": "error", "reason": format!("{reason}{i}"), "quantity": 1}))
+                .collect::<Vec<_>>()
+        };
+        let body = serde_json::json!({
+            "discarded_events": entries("d"),
+            "rate_limited_events": entries("r"),
+        });
+        let (mut discarded, mut rate_limited) = (0, 0);
+        for_each_outcome(&serde_json::to_vec(&body).unwrap(), |_, r, _| {
+            if r.starts_with('d') {
+                discarded += 1;
+            } else {
+                rate_limited += 1;
+            }
+        });
+        assert_eq!((discarded, rate_limited), (64, 64));
+    }
+
+    #[tokio::test]
+    async fn outcome_sums_saturate() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        sqlx::query(sql!(
+            "INSERT INTO client_report_outcomes (project_id, hour_bucket, category, reason, quantity)
+             VALUES (1, 0, 'error', 'sat', ?1)"
+        ))
+        .bind(i64::MAX - 5)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let outcomes: HashMap<OutcomeKey, u64> =
+            [((1, 0, "error".to_string(), "sat".to_string()), 10)].into();
+        let mut tx = pool.begin().await.unwrap();
+        upsert_outcomes(&mut tx, &outcomes).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let quantity: i64 = sqlx::query_scalar(sql!(
+            "SELECT quantity FROM client_report_outcomes WHERE project_id = 1 AND reason = 'sat'"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(quantity, i64::MAX);
     }
 
     #[tokio::test]

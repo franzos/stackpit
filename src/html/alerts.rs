@@ -553,6 +553,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn out_of_range_digest_shows_the_message_and_stores_nothing() {
+        let pool = crate::db::open_test_pool().await;
+        let (state, _chans) = AppState::for_test(pool.clone());
+        let resp = create_digest_schedule(
+            State(state),
+            Chrome(PageChrome::new(
+                "csrf".into(),
+                langid!("en"),
+                "/web/projects/".into(),
+            )),
+            ActiveOrg::with_memberships(
+                1,
+                Some(crate::orgs::Role::Owner),
+                vec![(1, crate::orgs::Role::Owner)],
+            ),
+            Form(CreateDigestForm {
+                project_id: None,
+                interval_secs: 60,
+            }),
+        )
+        .await;
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            html.contains("interval_secs must be between 300 and 31536000"),
+            "message missing from page"
+        );
+        assert!(queries::alerts::list_digest_schedules(&pool, None)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     // The populated notification-types row branch must localize cleanly too.
     #[test]
     fn alerts_notify_types_row_has_no_missing_keys() {

@@ -153,14 +153,37 @@ pub fn spawn_digest_task(
                 _ = cancel.cancelled() => return,
                 _ = tokio::time::sleep(Duration::from_secs(60)) => {}
             }
-            run_digest_cycle(&pool, &notify_tx).await;
+            run_digest_cycle(&pool, &notify_tx, &cancel).await;
         }
     });
+}
+
+/// Waits for room in the notification channel; `false` if it closed or shutdown cancelled the wait.
+async fn send_digest(
+    notify_tx: &tokio::sync::mpsc::Sender<crate::notify::NotificationEvent>,
+    event: crate::notify::NotificationEvent,
+    cancel: &CancellationToken,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            tracing::warn!("digest: notification not sent (shutting down)");
+            false
+        }
+        sent = notify_tx.send(event) => match sent {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("digest: notification not sent (channel closed): {e}");
+                false
+            }
+        },
+    }
 }
 
 async fn run_digest_cycle(
     pool: &DbPool,
     notify_tx: &tokio::sync::mpsc::Sender<crate::notify::NotificationEvent>,
+    cancel: &CancellationToken,
 ) {
     let now = chrono::Utc::now().timestamp();
 
@@ -205,7 +228,7 @@ async fn run_digest_cycle(
             continue;
         }
 
-        let mut any_sent = false;
+        let mut all_sent = true;
         if let Some(project_id) = schedule.project_id {
             let event = crate::notify::NotificationEvent {
                 trigger: crate::notify::NotifyTrigger::Digest,
@@ -224,10 +247,7 @@ async fn run_digest_cycle(
                     sample: false,
                 }),
             };
-            match notify_tx.try_send(event) {
-                Ok(()) => any_sent = true,
-                Err(e) => tracing::warn!("digest: dropped notification (channel full): {e}"),
-            }
+            all_sent = send_digest(notify_tx, event, cancel).await;
         } else {
             // Channels resolve per project (get_active_for_project), so each
             // event carries only its own project's data, never the whole org's.
@@ -253,26 +273,27 @@ async fn run_digest_cycle(
                         sample: false,
                     }),
                 };
-                match notify_tx.try_send(event) {
-                    Ok(()) => any_sent = true,
-                    Err(e) => tracing::warn!("digest: dropped notification (channel full): {e}"),
+                if !send_digest(notify_tx, event, cancel).await {
+                    all_sent = false;
+                    break;
                 }
             }
         }
 
-        if any_sent {
-            if let Err(e) =
-                crate::queries::alerts::update_digest_last_sent(pool, schedule.id, now).await
-            {
-                tracing::warn!("digest: failed to update last_sent: {e}");
-            }
+        if !all_sent {
+            return;
+        }
+        if let Err(e) =
+            crate::queries::alerts::update_digest_last_sent(pool, schedule.id, now).await
+        {
+            tracing::warn!("digest: failed to update last_sent: {e}");
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{run_digest_cycle, sourcemap_max_age_secs};
+    use super::{run_digest_cycle, sourcemap_max_age_secs, CancellationToken};
     use crate::config::Resolved;
     use crate::queries::test_helpers::{insert_test_event, insert_test_issue, open_test_db};
 
@@ -285,71 +306,60 @@ mod tests {
         assert_eq!(sourcemap_max_age_secs(&policy), Some(7 * 86400));
     }
 
-    #[tokio::test]
-    async fn global_digest_events_are_scoped_per_project() {
-        let pool = open_test_db().await;
+    /// Two active projects under org 1 and an org-wide digest schedule that is due.
+    async fn seed_org_digest(pool: &crate::db::DbPool) -> i64 {
         let now = chrono::Utc::now().timestamp();
-
         sqlx::query(
             "INSERT INTO projects (project_id, name, status)
              VALUES (1, 'Project A', 'active'), (2, 'Project B', 'active')",
         )
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
-
-        insert_test_event(
-            &pool,
-            "e1",
-            1,
-            now - 100,
-            Some("fp-a"),
-            Some("error"),
-            Some("Error A"),
-        )
-        .await;
-        insert_test_issue(
-            &pool,
-            "fp-a",
-            1,
-            Some("Error A"),
-            Some("error"),
-            now - 100,
-            now - 100,
-            1,
-            "unresolved",
-        )
-        .await;
-        insert_test_event(
-            &pool,
-            "e2",
-            2,
-            now - 100,
-            Some("fp-b"),
-            Some("error"),
-            Some("Error B"),
-        )
-        .await;
-        insert_test_issue(
-            &pool,
-            "fp-b",
-            2,
-            Some("Error B"),
-            Some("error"),
-            now - 100,
-            now - 100,
-            1,
-            "unresolved",
-        )
-        .await;
-
-        // Org-wide schedule (project_id = NULL), due immediately.
-        crate::queries::alerts::create_digest_schedule(&pool, 1, None, 3600)
+        for (pid, eid, fp, title) in [(1, "e1", "fp-a", "Error A"), (2, "e2", "fp-b", "Error B")] {
+            insert_test_event(
+                pool,
+                eid,
+                pid,
+                now - 100,
+                Some(fp),
+                Some("error"),
+                Some(title),
+            )
+            .await;
+            insert_test_issue(
+                pool,
+                fp,
+                pid,
+                Some(title),
+                Some("error"),
+                now - 100,
+                now - 100,
+                1,
+                "unresolved",
+            )
+            .await;
+        }
+        crate::queries::alerts::create_digest_schedule(pool, 1, None, 3600)
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn last_sent(pool: &crate::db::DbPool, id: i64) -> i64 {
+        crate::queries::alerts::get_digest_schedule(pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_sent
+    }
+
+    #[tokio::test]
+    async fn global_digest_events_are_scoped_per_project() {
+        let pool = open_test_db().await;
+        seed_org_digest(&pool).await;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        run_digest_cycle(&pool, &tx).await;
+        run_digest_cycle(&pool, &tx, &CancellationToken::new()).await;
         drop(tx);
 
         let mut events = Vec::new();
@@ -366,5 +376,64 @@ mod tests {
             );
             assert_eq!(digest.projects[0].project_id, ev.project_id);
         }
+    }
+
+    #[tokio::test]
+    async fn digest_waits_for_a_full_channel() {
+        let pool = open_test_db().await;
+        let id = seed_org_digest(&pool).await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::notify::NotificationEvent>(1);
+        let consumer = tokio::spawn(async move {
+            let mut got = Vec::new();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                match rx.recv().await {
+                    Some(ev) => got.push(ev.project_id),
+                    None => return got,
+                }
+            }
+        });
+        run_digest_cycle(&pool, &tx, &CancellationToken::new()).await;
+        drop(tx);
+
+        let mut got = consumer.await.unwrap();
+        got.sort_unstable();
+        assert_eq!(got, vec![1, 2], "every project's digest must arrive");
+        assert!(last_sent(&pool, id).await > 0);
+    }
+
+    #[tokio::test]
+    async fn closed_channel_does_not_advance_last_sent() {
+        let pool = open_test_db().await;
+        let id = seed_org_digest(&pool).await;
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        drop(rx);
+        run_digest_cycle(&pool, &tx, &CancellationToken::new()).await;
+
+        assert_eq!(last_sent(&pool, id).await, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_a_blocked_digest_send() {
+        let pool = open_test_db().await;
+        let id = seed_org_digest(&pool).await;
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            stop.cancel();
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_digest_cycle(&pool, &tx, &cancel),
+        )
+        .await
+        .expect("a full channel must not hold up shutdown");
+
+        assert_eq!(last_sent(&pool, id).await, 0);
     }
 }

@@ -85,13 +85,38 @@ fn resolve_provider(
             ),
         },
         "lettermint" | "postmark" | "sendgrid" => {
-            let token = secret
+            let token = own_token(secret)
                 .map(str::to_string)
                 .or_else(|| global_api_token(&email_cfg.provider, provider).map(str::to_string))
                 .ok_or_else(|| anyhow::anyhow!("email provider token not configured"))?;
             Ok(api_provider_config(provider, token))
         }
         other => anyhow::bail!("unknown email provider '{other}'"),
+    }
+}
+
+/// The integration's own provider token; blank reads as absent.
+fn own_token(secret: Option<&str>) -> Option<&str> {
+    secret.filter(|s| !s.trim().is_empty())
+}
+
+/// Mail on the instance's credentials always carries the instance sender.
+fn resolve_sender(
+    email_cfg: &EmailConfig,
+    int_provider: Option<&str>,
+    secret: Option<&str>,
+    int_from: Option<String>,
+    int_name: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let own_credentials =
+        !email_cfg.lock && int_provider != Some("smtp") && own_token(secret).is_some();
+    if own_credentials {
+        (
+            int_from.or_else(|| email_cfg.from_address.clone()),
+            int_name.or_else(|| email_cfg.from_name.clone()),
+        )
+    } else {
+        (email_cfg.from_address.clone(), email_cfg.from_name.clone())
     }
 }
 
@@ -127,14 +152,13 @@ pub async fn send(
             .and_then(|v| v.get(key).and_then(|f| f.as_str()).map(String::from))
     };
 
-    let (from, name) = if email_cfg.lock {
-        (email_cfg.from_address.clone(), email_cfg.from_name.clone())
-    } else {
-        (
-            int_str("from").or_else(|| email_cfg.from_address.clone()),
-            int_str("from_name").or_else(|| email_cfg.from_name.clone()),
-        )
-    };
+    let (from, name) = resolve_sender(
+        email_cfg,
+        int_str("provider").as_deref(),
+        secret,
+        int_str("from"),
+        int_str("from_name"),
+    );
     let provider_cfg = resolve_provider(email_cfg, int_str("provider").as_deref(), secret)?;
 
     let from = from.ok_or_else(|| anyhow::anyhow!("from address not configured"))?;
@@ -435,6 +459,87 @@ mod tests {
         assert_eq!(
             provider_label(&resolve_provider(&smtp, Some("smtp"), None).unwrap()),
             "smtp"
+        );
+    }
+
+    fn sender_cfg(lock: bool, provider: ProviderConfig) -> EmailConfig {
+        EmailConfig {
+            enabled: true,
+            from_address: Some("alerts@instance.test".into()),
+            from_name: Some("Instance".into()),
+            lock,
+            provider,
+        }
+    }
+
+    fn instance_sender() -> (Option<String>, Option<String>) {
+        (Some("alerts@instance.test".into()), Some("Instance".into()))
+    }
+
+    fn sender(
+        cfg: &EmailConfig,
+        provider: Option<&str>,
+        secret: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        resolve_sender(
+            cfg,
+            provider,
+            secret,
+            Some("ceo@victim.test".into()),
+            Some("CEO".into()),
+        )
+    }
+
+    #[test]
+    fn borrowed_credentials_use_the_instance_sender() {
+        let cfg = sender_cfg(false, ProviderConfig::Postmark { token: "t".into() });
+        assert_eq!(sender(&cfg, Some("postmark"), None), instance_sender());
+    }
+
+    #[test]
+    fn smtp_integration_uses_the_instance_sender() {
+        let cfg = sender_cfg(false, smtp_provider(SmtpTls::None, None));
+        assert_eq!(sender(&cfg, Some("smtp"), None), instance_sender());
+        assert_eq!(
+            sender(&cfg, Some("smtp"), Some("stray")),
+            instance_sender(),
+            "a stored secret never makes SMTP the integration's own credential",
+        );
+    }
+
+    #[test]
+    fn blank_secret_counts_as_borrowed() {
+        let cfg = sender_cfg(false, ProviderConfig::Postmark { token: "t".into() });
+        assert_eq!(
+            sender(&cfg, Some("postmark"), Some("  ")),
+            instance_sender()
+        );
+        match resolve_provider(&cfg, Some("postmark"), Some("")).unwrap() {
+            ProviderConfig::Postmark { token } => assert_eq!(token, "t"),
+            other => panic!("expected postmark, got {}", provider_label(&other)),
+        }
+    }
+
+    #[test]
+    fn own_token_keeps_the_integration_sender() {
+        let cfg = sender_cfg(false, ProviderConfig::Postmark { token: "t".into() });
+        assert_eq!(
+            sender(&cfg, Some("sendgrid"), Some("sg-own")),
+            (Some("ceo@victim.test".into()), Some("CEO".into())),
+        );
+        assert_eq!(
+            resolve_sender(&cfg, Some("postmark"), Some("pm-own"), None, None),
+            instance_sender(),
+            "a blank integration From still inherits the instance one",
+        );
+    }
+
+    #[test]
+    fn locked_mailer_uses_the_instance_sender() {
+        let cfg = sender_cfg(true, ProviderConfig::Postmark { token: "t".into() });
+        assert_eq!(
+            sender(&cfg, Some("postmark"), Some("pm-own")),
+            instance_sender()
         );
     }
 

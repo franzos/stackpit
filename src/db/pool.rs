@@ -25,11 +25,15 @@ pub async fn create_read_pool(url: &str) -> Result<DbPool> {
     create_pool_inner(url, None, false).await
 }
 
-/// Create the writer pool. For SQLite, max_connections=1 and writer-specific
-/// PRAGMAs are applied. For PostgreSQL, a standard pool is returned.
+/// Create the writer pool. SQLite: one connection with writer-specific PRAGMAs. PostgreSQL: four connections.
 pub async fn create_write_pool(url: &str) -> Result<DbPool> {
-    create_pool_inner(url, Some(1), true).await
+    create_pool_inner(url, Some(WRITE_POOL_SIZE), true).await
 }
+
+#[cfg(all(feature = "sqlite", not(feature = "postgres")))]
+const WRITE_POOL_SIZE: u32 = 1;
+#[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+const WRITE_POOL_SIZE: u32 = 4;
 
 /// Begin a transaction that reads before it writes; SQLite can't upgrade a deferred one once another writer commits.
 #[cfg(all(feature = "sqlite", not(feature = "postgres")))]
@@ -1043,6 +1047,13 @@ mod offline_tests {
         let embedded: Vec<i64> = (1..=37).collect();
         let applied: Vec<i64> = (1..=36).collect();
         assert!(offline_pending(&[34, 35, 36], &embedded, &applied).is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_pool_size() {
+        let pool = crate::db::open_test_pool().await;
+        let expected = if cfg!(feature = "postgres") { 4 } else { 1 };
+        assert_eq!(pool.options().get_max_connections(), expected);
     }
 
     #[cfg(all(feature = "postgres", not(feature = "sqlite")))]

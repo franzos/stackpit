@@ -9,7 +9,7 @@ use anyhow::Result;
 use simple_hll::HyperLogLog;
 use sqlx::QueryBuilder;
 
-use crate::db::{dyn_sql, sql, DbPool, MAX_FN, MIN_FN};
+use crate::db::{dyn_sql, sql, MAX_FN, MIN_FN};
 use crate::ingest::models::{
     ItemType, StorableAttachment, StorableEvent, StorageBucket, HLL_REGISTER_COUNT,
 };
@@ -654,13 +654,15 @@ async fn bulk_insert_logs_table(
 
 /// Upsert the issue row, tag counts, and HLL user counter for a new event.
 /// Only call this when `insert_event_row` returned `true` and there's a fingerprint.
-pub async fn upsert_issue_from_event(pool: &DbPool, event: &StorableEvent) -> Result<()> {
+/// Runs in the caller's transaction, which also holds the event row.
+pub async fn upsert_issue_from_event(
+    tx: &mut sqlx::Transaction<'_, crate::db::Db>,
+    event: &StorableEvent,
+) -> Result<()> {
     let fp = match event.fingerprint.as_deref() {
         Some(fp) => fp,
         None => return Ok(()),
     };
-
-    let mut tx = pool.begin().await?;
 
     let upsert_sql = format!(
         "INSERT INTO issues (fingerprint, project_id, title, level, first_seen, last_seen, event_count, status, item_type)
@@ -682,7 +684,7 @@ pub async fn upsert_issue_from_event(pool: &DbPool, event: &StorableEvent) -> Re
         .bind(event.timestamp)
         .bind(1i64)
         .bind(event.item_type.as_str())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
     for (key, value) in event.issue_tags() {
@@ -696,22 +698,25 @@ pub async fn upsert_issue_from_event(pool: &DbPool, event: &StorableEvent) -> Re
         .bind(fp)
         .bind(key)
         .bind(value)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
 
     // HLL read-modify-write inside the transaction to avoid lost-update races.
     if let Some(ref user_id) = event.user_identifier {
-        let existing: Option<(Vec<u8>,)> = sqlx::query_as(sql!(
+        // NULL until the first user is recorded; Postgres rejects decoding it as bytes.
+        let existing: Option<(Option<Vec<u8>>,)> = sqlx::query_as(sql!(
             "SELECT user_hll FROM issues WHERE project_id = ?1 AND fingerprint = ?2"
         ))
         .bind(event.project_id as i64)
         .bind(fp)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
 
         let mut hll: HyperLogLog<12> = match existing {
-            Some((buf,)) if buf.len() == HLL_REGISTER_COUNT => HyperLogLog::with_registers(buf),
+            Some((Some(buf),)) if buf.len() == HLL_REGISTER_COUNT => {
+                HyperLogLog::with_registers(buf)
+            }
             _ => HyperLogLog::new(),
         };
         hll.add_object(user_id);
@@ -722,11 +727,10 @@ pub async fn upsert_issue_from_event(pool: &DbPool, event: &StorableEvent) -> Re
         .bind(hll.get_registers())
         .bind(event.project_id as i64)
         .bind(fp)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -990,6 +994,48 @@ mod tests {
         let ids = insert_event_rows_bulk(&mut tx, events).await.unwrap();
         tx.commit().await.unwrap();
         ids
+    }
+
+    #[tokio::test]
+    async fn issue_upsert_rolls_back_with_the_event() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let mut event = plain_event("rb1", 1);
+        event.fingerprint = Some("fp-rb".to_string());
+        event.tags = vec![("browser".to_string(), "chrome".to_string())];
+
+        let mut tx = crate::db::begin_write(&pool).await.unwrap();
+        assert!(insert_event_row(&mut tx, &event).await.unwrap());
+        upsert_issue_from_event(&mut tx, &event).await.unwrap();
+        tx.rollback().await.unwrap();
+
+        for table in ["events", "issues", "issue_tag_values"] {
+            let n: i64 = sqlx::query_scalar(dyn_sql(&format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_upsert_records_the_user_on_a_new_issue() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let mut event = plain_event("hll1", 1);
+        event.fingerprint = Some("fp-hll".to_string());
+        event.user_identifier = Some("user-1".to_string());
+
+        let mut tx = crate::db::begin_write(&pool).await.unwrap();
+        assert!(insert_event_row(&mut tx, &event).await.unwrap());
+        upsert_issue_from_event(&mut tx, &event).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let stored: Option<Vec<u8>> = sqlx::query_scalar(sql!(
+            "SELECT user_hll FROM issues WHERE project_id = 1 AND fingerprint = 'fp-hll'"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored.map(|b| b.len()), Some(HLL_REGISTER_COUNT));
     }
 
     #[tokio::test]

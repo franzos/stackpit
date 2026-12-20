@@ -55,15 +55,48 @@ pub(super) fn validate_issuer_url_scheme(issuer: &str) -> Result<()> {
         }
         anyhow::bail!("auth.oauth.issuer_url must start with http:// or https://, got '{trimmed}'");
     };
+    if is_loopback_host(rest) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "auth.oauth.issuer_url '{trimmed}' uses http:// with a non-loopback host -- HTTPS is \
+         required. If Hydra is behind a TLS terminator, point issuer_url at the public HTTPS \
+         URL instead of the internal http:// listener."
+    )
+}
+
+/// `true` for an `http://` URL whose host is not loopback.
+pub(super) fn is_plain_http_remote(url: &str) -> bool {
+    url.trim()
+        .strip_prefix("http://")
+        .is_some_and(|rest| !is_loopback_host(rest))
+}
+
+/// `rest` is the URL after `scheme://`.
+fn is_loopback_host(rest: &str) -> bool {
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host_only = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    match host_only {
-        // `host.containers.internal` is a loopback alias on Podman/Docker Desktop.
-        "localhost" | "127.0.0.1" | "[::1]" | "::1" | "host.containers.internal" => Ok(()),
-        _ => anyhow::bail!(
-            "auth.oauth.issuer_url '{trimmed}' uses http:// with a non-loopback host -- HTTPS is \
-             required. If Hydra is behind a TLS terminator, point issuer_url at the public HTTPS \
-             URL instead of the internal http:// listener."
-        ),
+    // `host.containers.internal` is a loopback alias on Podman/Docker Desktop.
+    matches!(
+        host_only,
+        "localhost" | "127.0.0.1" | "[::1]" | "::1" | "host.containers.internal"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_http_remote_is_flagged() {
+        assert!(is_plain_http_remote("http://hydra:4445"));
+        for url in [
+            "http://127.0.0.1:4445",
+            "http://[::1]:1",
+            "http://localhost",
+            "https://x",
+        ] {
+            assert!(!is_plain_http_remote(url), "{url}");
+        }
     }
 }

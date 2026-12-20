@@ -11,6 +11,13 @@ use crate::server::AppState;
 
 use super::ApiError;
 
+fn query_error(e: anyhow::Error) -> ApiError {
+    match e.downcast_ref::<queries::alerts::InvalidInput>() {
+        Some(invalid) => ApiError::new(StatusCode::BAD_REQUEST, invalid.to_string()),
+        None => ApiError::internal(e),
+    }
+}
+
 // -- Alert rules -------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -103,7 +110,7 @@ pub async fn create_rule(
         body.cooldown_secs,
     )
     .await
-    .map_err(ApiError::internal)?;
+    .map_err(query_error)?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
 }
 
@@ -128,7 +135,7 @@ pub async fn update_rule(
     {
         Ok(0) => Err(ApiError::not_found(format!("not found: alert rule: {id}"))),
         Ok(_) => Ok(StatusCode::NO_CONTENT),
-        Err(e) => Err(ApiError::internal(e)),
+        Err(e) => Err(query_error(e)),
     }
 }
 
@@ -215,7 +222,7 @@ pub async fn create_digest(
         body.interval_secs,
     )
     .await
-    .map_err(ApiError::internal)?;
+    .map_err(query_error)?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
 }
 
@@ -240,7 +247,7 @@ pub async fn update_digest(
             "not found: digest schedule: {id}"
         ))),
         Ok(_) => Ok(StatusCode::NO_CONTENT),
-        Err(e) => Err(ApiError::internal(e)),
+        Err(e) => Err(query_error(e)),
     }
 }
 
@@ -259,5 +266,91 @@ pub async fn delete_digest(
         ))),
         Ok(_) => Ok(StatusCode::NO_CONTENT),
         Err(e) => Err(ApiError::internal(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orgs::Role;
+
+    fn owner() -> ActiveOrg {
+        ActiveOrg::with_memberships(1, Some(Role::Owner), vec![(1, Role::Owner)])
+    }
+
+    fn rule_body() -> CreateAlertRuleBody {
+        CreateAlertRuleBody {
+            project_id: None,
+            fingerprint: None,
+            trigger_kind: "threshold".into(),
+            threshold_count: Some(1),
+            window_secs: Some(60),
+            cooldown_secs: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_digest_out_of_range_is_400() {
+        let pool = crate::db::open_test_pool().await;
+        let (state, _chans) = AppState::for_test(pool);
+        let resp = create_digest(
+            owner(),
+            State(state),
+            Json(CreateDigestBody {
+                project_id: None,
+                interval_secs: 299,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn update_rule_out_of_range_is_400() {
+        let pool = crate::db::open_test_pool().await;
+        let id = queries::alerts::create_alert_rule(
+            &pool,
+            1,
+            None,
+            None,
+            "threshold",
+            Some(1),
+            Some(60),
+            0,
+        )
+        .await
+        .unwrap();
+        let (state, _chans) = AppState::for_test(pool);
+        let resp = update_rule(
+            owner(),
+            State(state),
+            Path(id),
+            Json(UpdateAlertRuleBody {
+                threshold_count: Some(1),
+                window_secs: Some(2_592_001),
+                cooldown_secs: 0,
+                enabled: true,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn create_rule_over_cap_is_400() {
+        let pool = crate::db::open_test_pool().await;
+        let (state, _chans) = AppState::for_test(pool);
+        for _ in 0..200 {
+            let resp = create_rule(owner(), State(state.clone()), Json(rule_body()))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+        let resp = create_rule(owner(), State(state), Json(rule_body()))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }

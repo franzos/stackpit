@@ -109,29 +109,9 @@ impl ServerHandler for McpServer {
 
     async fn on_custom_request(
         &self,
-        request: CustomRequest,
+        _request: CustomRequest,
         _context: RequestContext<RoleServer>,
     ) -> Result<CustomResult, ErrorData> {
-        // rmcp decodes `ClientRequest` untagged, so a `tools/call` whose
-        // `arguments` is not a JSON object fails the typed shape and arrives
-        // here. It is still a tool-level mistake the model can correct.
-        if request.method == "tools/call" {
-            let name = request
-                .params
-                .as_ref()
-                .and_then(|params| params.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if tools::find(name).is_none() {
-                return Err(ErrorData::invalid_params("Unknown tool", None));
-            }
-            let mut result = tools::failure(&tools::non_object_arguments());
-            // Serialized by hand, so the legacy-peer strip never runs.
-            result.result_type = None;
-            return serde_json::to_value(result)
-                .map(CustomResult::new)
-                .map_err(|_| ErrorData::internal_error("internal error", None));
-        }
         Err(method_not_found())
     }
 

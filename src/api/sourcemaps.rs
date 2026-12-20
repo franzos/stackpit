@@ -12,6 +12,8 @@ use crate::server::AppState;
 const MAX_CHUNK_FIELDS: usize = 128;
 const MAX_CHUNK_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
+static ASSEMBLE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 /// GET /api/0/organizations/{org}/chunk-upload/ returns upload config.
 pub async fn chunk_upload_config(
     State(state): State<AppState>,
@@ -85,7 +87,7 @@ pub async fn chunk_upload(
                     ));
                 }
 
-                let checksum = sha1_hex(&data);
+                let checksum = sourcemap::sha1_hex(&data);
                 sourcemap::store_chunk(pool, &checksum, &data, key_project_id)
                     .await
                     .map_err(|e| {
@@ -171,6 +173,12 @@ pub async fn assemble(
         })));
     }
 
+    // An assembled bundle can take about 1 GiB; the permit lives until the handler returns.
+    let _permit = ASSEMBLE
+        .acquire()
+        .await
+        .map_err(super::ApiError::internal)?;
+
     let zip_data = sourcemap::assemble_chunks(pool, &body.chunks, project_id)
         .await
         .map_err(|e| {
@@ -182,22 +190,18 @@ pub async fn assemble(
             }
         })?;
 
-    if let Some(ref expected) = body.checksum {
-        let actual = sha1_hex(&zip_data);
-        if actual != *expected {
-            return Err(super::ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "bundle checksum mismatch",
-            ));
-        }
-    }
-
-    // Offloaded to a blocking task so ZIP decode + JSON parse don't stall the runtime.
-    let entries = sourcemap::parse_artifact_bundle(zip_data)
+    let entries = sourcemap::parse_artifact_bundle(zip_data, body.checksum)
         .await
         .map_err(|e| {
-            tracing::error!("parse artifact bundle: {e}");
-            super::ApiError::internal(e)
+            if e.downcast_ref::<sourcemap::ChecksumMismatch>().is_some() {
+                super::ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
+            } else if e.downcast_ref::<sourcemap::BadBundle>().is_some() {
+                tracing::warn!("assemble: {e}");
+                super::ApiError::new(StatusCode::BAD_REQUEST, "invalid artifact bundle")
+            } else {
+                tracing::error!("parse artifact bundle: {e}");
+                super::ApiError::internal(e)
+            }
         })?;
 
     // Chunks are kept on failure so sentry-cli can retry the assemble.
@@ -229,12 +233,6 @@ fn resolve_project_id(projects: &Option<Vec<serde_json::Value>>) -> u64 {
                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
         })
         .unwrap_or(0)
-}
-
-fn sha1_hex(data: &[u8]) -> String {
-    use sha1::Digest;
-    let hash = sha1::Sha1::digest(data);
-    hex::encode(hash)
 }
 
 #[cfg(all(test, feature = "sqlite", not(feature = "postgres")))]
@@ -279,7 +277,7 @@ mod tests {
             .await
             .unwrap();
         let zip = bundle();
-        let checksum = sha1_hex(&zip);
+        let checksum = sourcemap::sha1_hex(&zip);
         sourcemap::store_chunk(&pool, &checksum, &zip, 1)
             .await
             .unwrap();
@@ -288,14 +286,22 @@ mod tests {
     }
 
     async fn call_assemble(state: &AppState, checksum: &str) -> axum::response::Response {
+        call_assemble_with(state, checksum, checksum).await
+    }
+
+    async fn call_assemble_with(
+        state: &AppState,
+        bundle_checksum: &str,
+        chunk: &str,
+    ) -> axum::response::Response {
         let mut headers = HeaderMap::new();
         headers.insert(
             "authorization",
             HeaderValue::from_str(&format!("Bearer {TOKEN}")).unwrap(),
         );
         let body = AssembleRequest {
-            checksum: Some(checksum.to_string()),
-            chunks: vec![checksum.to_string()],
+            checksum: Some(bundle_checksum.to_string()),
+            chunks: vec![chunk.to_string()],
             projects: None,
         };
         match assemble(State(state.clone()), headers, Json(body)).await {
@@ -336,5 +342,69 @@ mod tests {
             count(&state.pool, "SELECT COUNT(*) FROM upload_chunks").await,
             1
         );
+    }
+
+    async fn body_json(resp: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn assemble_checksum_mismatch_is_400() {
+        let (state, checksum) = setup().await;
+        let wrong = "0".repeat(40);
+        let resp = call_assemble_with(&state, &wrong, &checksum).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(resp).await,
+            json!({ "detail": "bundle checksum mismatch" })
+        );
+        assert_eq!(
+            count(&state.pool, "SELECT COUNT(*) FROM sourcemaps").await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn assemble_non_zip_bundle_is_400() {
+        let (state, _) = setup().await;
+        let data = b"not a zip archive";
+        let checksum = sourcemap::sha1_hex(data);
+        sourcemap::store_chunk(&state.sourcemap_pool, &checksum, data, 1)
+            .await
+            .unwrap();
+        let resp = call_assemble(&state, &checksum).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            count(&state.pool, "SELECT COUNT(*) FROM upload_chunks").await,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn second_assemble_waits_for_the_first() {
+        let (state, checksum) = setup().await;
+        let permit = ASSEMBLE.acquire().await.unwrap();
+        let mut call = std::pin::pin!(call_assemble(&state, &checksum));
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(150), call.as_mut()).await;
+        assert!(waited.is_err(), "assemble ran while the permit was held");
+        drop(permit);
+        assert_eq!(call.await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn stored_sourcemap_round_trips_through_decode() {
+        let (state, checksum) = setup().await;
+        let resp = call_assemble(&state, &checksum).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM sourcemaps")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        let sm = sourcemap::decode_sourcemap(&data).unwrap();
+        assert_eq!(sm.get_source(0), Some("app.js"));
     }
 }

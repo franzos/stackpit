@@ -29,6 +29,9 @@ struct IntrospectionResponse {
     /// RFC 7662 §2.2. Opaque path accepts this as an `aud` alternative.
     #[serde(default)]
     client_id: Option<String>,
+    /// Hydra extension: `access_token` or `refresh_token`.
+    #[serde(default)]
+    token_use: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -90,6 +93,14 @@ impl BearerGate {
             tracing::debug!("bearer rejected: active=false");
             self.negative_cache_store(token_key);
             return BearerAuthOutcome::InvalidToken;
+        }
+
+        if let Some(token_use) = body.token_use.as_deref() {
+            if token_use != "access_token" {
+                tracing::debug!(token_use, "bearer rejected: not an access token");
+                self.negative_cache_store(token_key);
+                return BearerAuthOutcome::InvalidToken;
+            }
         }
 
         // Some IdPs omit `aud` on opaque tokens. Falling back to a `client_id`

@@ -1,4 +1,5 @@
 use crate::db::DbPool;
+use crate::ingest::models::StorableEvent;
 use crate::queries;
 use crate::sync::client::{SentryClient, SentryProject};
 use crate::sync::state;
@@ -62,11 +63,7 @@ pub async fn sync_project_events(
 
         for sentry_event in &page.events {
             let storable = transform::to_storable_event(sentry_event, project.id)?;
-            let mut tx = pool.begin().await?;
-            let is_new = queries::event_writes::insert_event_row(&mut tx, &storable).await?;
-            tx.commit().await?;
-            if is_new {
-                queries::event_writes::upsert_issue_from_event(pool, &storable).await?;
+            if store_synced_event(pool, &storable).await? {
                 inserted += 1;
             }
 
@@ -110,4 +107,49 @@ pub async fn sync_project_events(
         project.slug
     );
     Ok(())
+}
+
+/// Store a synced event and, when it is new, its issue. Returns whether the event was new.
+async fn store_synced_event(pool: &DbPool, storable: &StorableEvent) -> Result<bool> {
+    let mut tx = crate::db::begin_write(pool).await?;
+    let is_new = queries::event_writes::insert_event_row(&mut tx, storable).await?;
+    if is_new {
+        queries::event_writes::upsert_issue_from_event(&mut tx, storable).await?;
+    }
+    tx.commit().await?;
+    Ok(is_new)
+}
+
+#[cfg(all(test, feature = "sqlite", not(feature = "postgres")))]
+mod tests {
+    use super::*;
+    use crate::db::sql;
+    use crate::ingest::models::ItemType;
+
+    #[tokio::test]
+    async fn failed_issue_upsert_leaves_no_event() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        sqlx::query("DROP TABLE issue_tag_values")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut event = StorableEvent::new(
+            "sync1".to_string(),
+            ItemType::Event,
+            serde_json::to_vec(&serde_json::json!({"message": "hi"})).unwrap(),
+            1,
+            "k".to_string(),
+        );
+        event.fingerprint = Some("fp-sync".to_string());
+        event.tags = vec![("browser".to_string(), "chrome".to_string())];
+
+        assert!(store_synced_event(&pool, &event).await.is_err());
+
+        let events: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM events"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
+    }
 }

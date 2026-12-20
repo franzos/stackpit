@@ -778,10 +778,9 @@ mod tests {
         assert_eq!(body["error"]["message"], "Unknown tool");
     }
 
-    // A bad argument is a tool-level mistake the model can correct, not a
-    // protocol error.
+    // Non-object `arguments` fails the CallToolRequest schema: a protocol error.
     #[tokio::test]
-    async fn a_non_object_arguments_value_is_a_tool_error() {
+    async fn a_non_object_arguments_value_is_invalid_params() {
         let resp = app()
             .await
             .oneshot(post_request(json!({
@@ -794,11 +793,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = json_body(resp).await;
-        assert_eq!(body["result"]["isError"], true);
-        assert_eq!(
-            body["result"]["content"][0]["text"],
-            "arguments must be a JSON object"
-        );
+        assert_eq!(body["error"]["code"], -32602);
     }
 
     // A client that predates structured output renders the text copy; a modern

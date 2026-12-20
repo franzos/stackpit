@@ -21,15 +21,11 @@ pub async fn create_api_key(
     key_prefix: &str,
 ) -> Result<()> {
     sqlx::query(sql!(
-        "DELETE FROM api_keys WHERE project_id = ?1 AND scope = ?2"
-    ))
-    .bind(project_id as i64)
-    .bind(scope)
-    .execute(pool)
-    .await?;
-
-    sqlx::query(sql!(
-        "INSERT INTO api_keys (key_hash, key_prefix, project_id, scope) VALUES (?1, ?2, ?3, ?4)"
+        "INSERT INTO api_keys (key_hash, key_prefix, project_id, scope) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (project_id, scope) DO UPDATE SET
+             key_hash = excluded.key_hash,
+             key_prefix = excluded.key_prefix,
+             created_at = excluded.created_at"
     ))
     .bind(key_hash)
     .bind(key_prefix)
@@ -132,5 +128,33 @@ mod tests {
             .await
             .unwrap();
         assert!(info.is_none(), "unknown hash must not return a row");
+    }
+
+    #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+    #[tokio::test]
+    async fn concurrent_create_api_key_keeps_one_key() {
+        let pool = open_test_db().await;
+        let hashes: Vec<String> = (0..8)
+            .map(|i| hex::encode(Sha256::digest(format!("sk_race_{i}").as_bytes())))
+            .collect();
+        let results = futures::future::join_all(
+            hashes
+                .iter()
+                .map(|h| create_api_key(&pool, 42, "events:write", h, "sk_race_")),
+        )
+        .await;
+        for r in &results {
+            assert!(r.is_ok(), "results: {results:?}");
+        }
+
+        let count: i64 = sqlx::query_scalar(sql!(
+            "SELECT COUNT(*) FROM api_keys WHERE project_id = ?1 AND scope = ?2"
+        ))
+        .bind(42_i64)
+        .bind("events:write")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
     }
 }

@@ -1186,6 +1186,36 @@ mod tests {
         assert!(matches!(outcome, BearerAuthOutcome::Ok(_)));
     }
 
+    fn opaque_body_with_token_use(token_use: &str) -> String {
+        format!(
+            r#"{{"active":true,"sub":"alice","aud":["https://mcp.example.com"],"iss":"https://hydra.example.com","scope":"stackpit:events:read","token_use":"{token_use}","exp":{}}}"#,
+            now() + 300
+        )
+    }
+
+    #[tokio::test]
+    async fn opaque_refresh_token_is_rejected_and_negative_cached() {
+        let (addr, hits) = spawn_introspection_server(opaque_body_with_token_use("refresh_token"));
+        let gate = base_gate(|c| c.introspection_url = Some(format!("http://{addr}/introspect")));
+        for _ in 0..2 {
+            let outcome = gate
+                .authorize(Some("opaque-refresh-token"), "stackpit:events:read")
+                .await;
+            assert!(matches!(outcome, BearerAuthOutcome::InvalidToken));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn opaque_access_token_use_is_accepted() {
+        let (addr, _) = spawn_introspection_server(opaque_body_with_token_use("access_token"));
+        let gate = base_gate(|c| c.introspection_url = Some(format!("http://{addr}/introspect")));
+        let outcome = gate
+            .authorize(Some("opaque-access-token"), "stackpit:events:read")
+            .await;
+        assert!(matches!(outcome, BearerAuthOutcome::Ok(_)));
+    }
+
     #[tokio::test]
     async fn revocation_negative_cached_within_ttl() {
         let counter = Arc::new(CountingRevocation {

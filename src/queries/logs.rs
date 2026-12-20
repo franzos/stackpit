@@ -22,7 +22,8 @@ fn push_log_filter_conditions(
         qb.push_bind(trace_id.as_str());
     }
     if let Some(ref query) = filter.query {
-        qb.push(" AND body LIKE ");
+        qb.push(" AND body");
+        qb.push(super::LIKE_CI);
         qb.push_bind(super::like_contains(query));
         qb.push(" ESCAPE '\\'");
     }
@@ -116,5 +117,19 @@ mod tests {
         let windowed = list_logs(&pool, 1, &filter, &page).await.unwrap();
         assert_eq!(windowed.total, 1);
         assert_eq!(windowed.items[0].body.as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn list_logs_query_is_case_insensitive() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        insert_log(&pool, 1, 100, "Payment Failed").await;
+
+        let filter = LogFilter {
+            query: Some("payment FAILED".to_string()),
+            ..Default::default()
+        };
+        let page = Page::new(Some(0), Some(25));
+        let got = list_logs(&pool, 1, &filter, &page).await.unwrap();
+        assert_eq!(got.total, 1);
     }
 }

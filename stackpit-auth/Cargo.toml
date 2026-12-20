@@ -21,7 +21,7 @@ thiserror = "2"
 # JWKS cache and key rules for the MCP JWT arm.
 oidc-relying-party = "0.5"
 # O(1) LRU eviction for the bearer + revocation caches.
-lru = "0.18"
+lru = "0.19"
 parking_lot = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

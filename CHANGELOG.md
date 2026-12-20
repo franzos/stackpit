@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.4.26] - 2026-12-20
+
+### Security
+- No-auth mode rejects requests with a foreign `Host` header
+- Email integrations on instance credentials send with the instance From
+- zstd 0.14 (CVE-2026-124851) and AWS-LC 0.48 (CVE-2026-134056)
+- Sessions older than five days are dropped; at most 100 aggregates per item
+- Alert rules are capped at 200 per org; alert and digest intervals are bounded
+- Client reports read at most 64 entries per array
+- MCP introspection rejects refresh tokens
+- `stackpit sync` no longer imports inactive keys
+
+### Changed
+- Chained exceptions are titled and grouped by the last exception; affected issues split once
+- A session counts toward the total once, on its init update
+- Future span and log timestamps are set to the receive time
+- Search is case-insensitive on PostgreSQL
+- Startup warns about non-Secure session cookies and plain-http MCP URLs
+- An invalid artifact bundle returns 400; assembles run one at a time
+- MCP: non-object tool `arguments` return JSON-RPC error -32602
+- PostgreSQL uses four foreground write connections
+
+### Fixed
+- Events queued during shutdown are written
+- Rollup sums saturate instead of overflowing
+- Digests are not marked sent when a notification was dropped
+- Alert cooldown no longer fires on database errors
+- `stackpit sync` on PostgreSQL: new issues with a user identifier
+
 ## [0.4.25] - 2026-12-15
 
 ### Fixed

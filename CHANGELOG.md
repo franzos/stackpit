@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.27] - 2026-12-22
+
+### Added
+- Admin users page (`/web/admin/users`) where a superuser clears a user's email
+
+### Changed
+- Operator guide covers the email-conflict error, the claims read, and `web_audience`
+
 ## [0.4.26] - 2026-12-20
 
 ### Security

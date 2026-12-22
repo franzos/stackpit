@@ -154,13 +154,12 @@ stackpit serve &
 | Method | Command |
 |--------|---------|
 | Cargo | `cargo install stackpit` |
-| Homebrew | `brew tap franzos/tap && brew install stackpit` |
 | Debian/Ubuntu | Download [`.deb`](https://github.com/franzos/stackpit/releases) — `sudo dpkg -i stackpit_*_amd64.deb` |
 | Fedora/RHEL | Download [`.rpm`](https://github.com/franzos/stackpit/releases) — `sudo rpm -i stackpit-*.x86_64.rpm` |
 | Guix | `guix install -L <panther> stackpit` ([Panther channel](https://github.com/franzos/panther)) |
 | Docker | `docker pull ghcr.io/franzos/stackpit:latest` ([all tags](https://github.com/franzos/stackpit/pkgs/container/stackpit)) |
 
-Pre-built binaries for Linux (x86_64) and macOS (Apple Silicon, Intel) on [GitHub Releases](https://github.com/franzos/stackpit/releases).
+Pre-built binaries for Linux (x86_64, aarch64) on [GitHub Releases](https://github.com/franzos/stackpit/releases).
 
 ## Running
 

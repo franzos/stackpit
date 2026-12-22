@@ -66,7 +66,10 @@ rate_limit = 300
 #                                       # Unset = RS256, RS384, RS512, PS256, PS384, PS512 and
 #                                       # ES384, where the IdP advertises them. ES256 and EdDSA
 #                                       # are accepted only when listed here.
-# # web_audience              = "stackpit-web"     # Hydra/Forseti only: sent as `audience=`
+# # web_audience              = "stackpit-web"     # Hydra/Forseti only: sent as `audience=`.
+#                                       # Accepted only for a value already registered on
+#                                       # the client. A new resource is requested with
+#                                       # RFC 8707 `resource=`, as [auth.mcp] does.
 # # organization_id           = "acme"             # Forseti only: org to sign in to
 # # access_token_max_ttl_secs = 86400   # ceiling for back-channel revocation TTL
 # # refresh_token_max_ttl_secs = 1209600  # 14d default; ceiling for marker TTL when

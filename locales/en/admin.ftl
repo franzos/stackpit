@@ -13,6 +13,26 @@ admin-id-prefix = id:
 admin-no-orgs = No orgs available
 admin-assign = Assign
 
+# Users page (templates/admin_users.html). Reuses admin-id-prefix.
+admin-users-title = Users - Stackpit
+admin-users-heading = Users
+admin-users-subtitle = Accounts that signed in through SSO. Clearing an email keeps the account and its memberships.
+admin-users-empty = No users yet. Accounts appear after their first SSO sign-in.
+admin-users-count = { $count ->
+    [one] { $count } user
+   *[other] { $count } users
+}
+admin-users-pagination-label = User pages
+admin-users-col-id = ID
+admin-users-col-issuer = Issuer
+admin-users-col-subject = Subject
+admin-users-col-email = Email
+admin-users-col-name = Name
+admin-users-col-last-seen = Last seen
+admin-users-clear-email = Clear email
+admin-nav-users = Users
+admin-nav-unassigned = Unassigned projects
+
 # Commercial license page (templates/admin_license.html).
 license-watermark = Licensed to
 license-page-title = License

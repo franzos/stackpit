@@ -1,0 +1,155 @@
+---
+source: src/html/admin.rs
+expression: "crate::html::redact_versions(tmpl.render().unwrap())"
+---
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Users - Stackpit</title>
+    <link rel="preload"
+          href="/web/_assets/fonts/Inter-Regular.woff2"
+          as="font"
+          type="font/woff2"
+          crossorigin>
+    <link rel="preload"
+          href="/web/_assets/fonts/Inter-SemiBold.woff2"
+          as="font"
+          type="font/woff2"
+          crossorigin>
+    <link rel="stylesheet" href="/web/_assets/style.css?v=ASSET_VERSION">
+    <link rel="icon" type="image/png" href="/web/_assets/icon.png?v=ASSET_VERSION">
+    <script src="/web/_assets/bulk.js?v=ASSET_VERSION" defer></script>
+    <script src="/web/_assets/confirm.js?v=ASSET_VERSION" defer></script>
+    <script src="/web/_assets/select-all.js?v=ASSET_VERSION" defer></script>
+    <script src="/web/_assets/stop-propagation.js?v=ASSET_VERSION" defer></script>
+  </head>
+  <body class="min-h-screen">
+    
+      <div class="flex" style="height: 100dvh; overflow: hidden">
+        <aside class="w-[var(--spacing-sidebar)] shrink-0 border-e border-outline-variant flex flex-col"
+               style="background: var(--color-surface-container-low)">
+          <a href="/web/projects/"
+             class="flex items-center gap-2 px-4 h-14 border-b border-outline-variant">
+            <img src="/web/_assets/icon.png?v=ASSET_VERSION" alt="" width="22" height="22">
+            <span class="font-semibold">Stackpit</span>
+          </a>
+          <nav class="flex-1 py-3 overflow-y-auto"
+               aria-label="Primary">
+            
+  
+  <div class="px-2 space-y-0.5">
+    <a href="/web/projects/"
+       class="sidebar-link">
+      <span>Projects</span>
+    </a>
+    <a href="/web/traces/"
+       class="sidebar-link">
+      <span>Traces</span>
+    </a>
+    <a href="/web/events/"
+       class="sidebar-link">
+      <span>Events</span>
+    </a>
+    <a href="/web/releases/"
+       class="sidebar-link">
+      <span>Releases</span>
+    </a>
+  </div>
+
+
+          </nav>
+          <div class="border-t border-outline-variant py-2 px-2 space-y-0.5">
+            <a href="/web/organizations" class="sidebar-link"><span>Organizations</span></a>
+            <a href="/web/settings/integrations/" class="sidebar-link"><span>Settings</span></a>
+            <a href="/web/settings/defaults/" class="sidebar-link"><span>Browser defaults</span></a>
+            <details>
+              <summary class="sidebar-link cursor-pointer select-none"><span>English</span></summary>
+              <div class="mt-1 space-y-0.5">
+                
+                  <a href="/web/lang/en?next=/web/projects/"
+                     class="sidebar-link sidebar-link-active"><span>English</span></a>
+                
+                  <a href="/web/lang/de?next=/web/projects/"
+                     class="sidebar-link"><span>Deutsch</span></a>
+                
+                  <a href="/web/lang/fr?next=/web/projects/"
+                     class="sidebar-link"><span>Français</span></a>
+                
+                  <a href="/web/lang/es?next=/web/projects/"
+                     class="sidebar-link"><span>Español</span></a>
+                
+                  <a href="/web/lang/it?next=/web/projects/"
+                     class="sidebar-link"><span>Italiano</span></a>
+                
+                  <a href="/web/lang/pt?next=/web/projects/"
+                     class="sidebar-link"><span>Português</span></a>
+                
+                  <a href="/web/lang/ru?next=/web/projects/"
+                     class="sidebar-link"><span>Русский</span></a>
+                
+                  <a href="/web/lang/th?next=/web/projects/"
+                     class="sidebar-link"><span>ไทย</span></a>
+                
+                  <a href="/web/lang/ar?next=/web/projects/"
+                     class="sidebar-link"><span>العربية</span></a>
+                
+              </div>
+            </details>
+            <form method="post" action="/web/logout" class="contents">
+              <input type="hidden" name="csrf_token" value="test-csrf-token">
+              <button type="submit" class="sidebar-link">
+                <span>Logout</span>
+              </button>
+            </form>
+          </div>
+        </aside>
+        <div class="flex-1 min-w-0 flex flex-col">
+          <header class="h-14 border-b border-outline-variant px-6 flex items-center"
+                  style="background: var(--color-surface)">
+            <nav class="text-[13px] flex items-center gap-1.5"
+                 aria-label="Breadcrumb">
+              <a href="/web/projects/" class="breadcrumb-link">Projects</a>
+              
+  <span class="breadcrumb-sep">›</span>
+  <span>Admin</span>
+  <span class="breadcrumb-sep">›</span>
+  <span>Users</span>
+
+            </nav>
+          </header>
+          <main class="flex-1 px-6 py-6 min-w-0 overflow-y-auto">
+            
+  <div class="page-header">
+    <div>
+      <h1>Users</h1>
+      <p class="text-muted text-[13px] mt-1">Accounts that signed in through SSO. Clearing an email keeps the account and its memberships.</p>
+    </div>
+  </div>
+
+  
+    <div class="card">
+      <p class="empty">No users yet. Accounts appear after their first SSO sign-in.</p>
+    </div>
+  
+
+  <div class="mt-4">
+    <a href="/web/admin/unassigned" class="breadcrumb-link text-[13px]">Unassigned projects</a>
+  </div>
+
+          </main>
+          <footer class="h-8 shrink-0 border-t border-outline-variant px-6 flex items-center justify-between text-xs text-on-surface-variant"
+                  style="background: var(--color-surface)">
+            <span>
+              &copy; YEAR <a href="https://gofranz.com/" class="breadcrumb-link" target="_blank" rel="noopener">Franz Geffke</a>
+            </span>
+            <span class="text-mono">vVERSION</span>
+          </footer>
+        </div>
+      </div>
+    
+    
+  </body>
+</html>

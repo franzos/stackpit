@@ -11,6 +11,25 @@ admin-id-prefix = id :
 admin-no-orgs = Aucune organisation disponible
 admin-assign = Attribuer
 
+admin-users-title = Utilisateurs - Stackpit
+admin-users-heading = Utilisateurs
+admin-users-subtitle = Comptes connectés via SSO. Effacer une adresse e-mail conserve le compte et ses adhésions.
+admin-users-empty = Aucun utilisateur pour l'instant. Les comptes apparaissent après leur première connexion SSO.
+admin-users-count = { $count ->
+    [one] { $count } utilisateur
+   *[other] { $count } utilisateurs
+}
+admin-users-pagination-label = Pages des utilisateurs
+admin-users-col-id = ID
+admin-users-col-issuer = Émetteur
+admin-users-col-subject = Sujet
+admin-users-col-email = E-mail
+admin-users-col-name = Nom
+admin-users-col-last-seen = Dernière apparition
+admin-users-clear-email = Effacer l'e-mail
+admin-nav-users = Utilisateurs
+admin-nav-unassigned = Projets non attribués
+
 # Page de licence commerciale (templates/admin_license.html).
 license-watermark = Sous licence pour
 license-page-title = Licence

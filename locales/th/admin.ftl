@@ -13,6 +13,24 @@ admin-id-prefix = id:
 admin-no-orgs = ไม่มีองค์กรให้เลือก
 admin-assign = กำหนด
 
+admin-users-title = ผู้ใช้ - Stackpit
+admin-users-heading = ผู้ใช้
+admin-users-subtitle = บัญชีที่ลงชื่อเข้าใช้ผ่าน SSO การล้างอีเมลจะยังคงเก็บบัญชีและการเป็นสมาชิกไว้
+admin-users-empty = ยังไม่มีผู้ใช้ บัญชีจะปรากฏหลังจากลงชื่อเข้าใช้ผ่าน SSO ครั้งแรก
+admin-users-count = { $count ->
+   *[other] ผู้ใช้ { $count } คน
+}
+admin-users-pagination-label = หน้ารายชื่อผู้ใช้
+admin-users-col-id = ID
+admin-users-col-issuer = ผู้ออกโทเค็น
+admin-users-col-subject = ตัวระบุผู้ใช้
+admin-users-col-email = อีเมล
+admin-users-col-name = ชื่อ
+admin-users-col-last-seen = พบล่าสุด
+admin-users-clear-email = ล้างอีเมล
+admin-nav-users = ผู้ใช้
+admin-nav-unassigned = โปรเจกต์ที่ยังไม่ได้กำหนด
+
 # หน้าใบอนุญาตเชิงพาณิชย์ (templates/admin_license.html)
 license-watermark = ได้รับอนุญาตให้ใช้งานโดย
 license-page-title = ใบอนุญาต

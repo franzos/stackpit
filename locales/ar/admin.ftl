@@ -11,6 +11,29 @@ admin-id-prefix = id:
 admin-no-orgs = لا توجد مؤسسات متاحة
 admin-assign = تعيين
 
+admin-users-title = المستخدمون - Stackpit
+admin-users-heading = المستخدمون
+admin-users-subtitle = حسابات سجّلت الدخول عبر SSO. يؤدي مسح البريد الإلكتروني إلى الإبقاء على الحساب وعضوياته.
+admin-users-empty = لا يوجد مستخدمون بعد. تظهر الحسابات بعد أول تسجيل دخول عبر SSO.
+admin-users-count = { $count ->
+    [zero] لا مستخدمين
+    [one] مستخدم واحد
+    [two] مستخدمان
+    [few] { $count } مستخدمين
+    [many] { $count } مستخدمًا
+   *[other] { $count } مستخدم
+}
+admin-users-pagination-label = صفحات المستخدمين
+admin-users-col-id = المعرّف
+admin-users-col-issuer = المُصدِر
+admin-users-col-subject = الموضوع
+admin-users-col-email = البريد الإلكتروني
+admin-users-col-name = الاسم
+admin-users-col-last-seen = آخر ظهور
+admin-users-clear-email = مسح البريد الإلكتروني
+admin-nav-users = المستخدمون
+admin-nav-unassigned = المشاريع غير المعيّنة
+
 # صفحة الترخيص التجاري (templates/admin_license.html).
 license-watermark = مرخّص لـ
 license-page-title = الترخيص

@@ -269,7 +269,9 @@ pub struct OAuthConfig {
     #[serde(default)]
     pub trusted_audiences: Vec<String>,
     /// Sent as the non-standard `audience` authorize param (Hydra/Forseti
-    /// bind it into the access token's `aud`). Empty = omit.
+    /// bind it into the access token's `aud`). The provider accepts only a
+    /// value already registered on the client; a new resource is requested
+    /// with RFC 8707 `resource=`. Empty = omit.
     #[serde(default)]
     pub web_audience: String,
     /// Forseti org to scope logins into: appended as the `organization_id`

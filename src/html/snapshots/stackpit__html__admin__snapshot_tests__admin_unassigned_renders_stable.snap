@@ -135,6 +135,10 @@ expression: "crate::html::redact_versions(tmpl.render().unwrap())"
     </div>
   
 
+  <div class="mt-4">
+    <a href="/web/admin/users" class="breadcrumb-link text-[13px]">Users</a>
+  </div>
+
           </main>
           <footer class="h-8 shrink-0 border-t border-outline-variant px-6 flex items-center justify-between text-xs text-on-surface-variant"
                   style="background: var(--color-surface)">

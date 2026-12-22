@@ -477,6 +477,11 @@ pub fn routes() -> Router<AppState> {
             "/web/admin/projects/{id}/assign",
             post(admin::assign_project),
         )
+        .route("/web/admin/users", get(admin::users_view))
+        .route(
+            "/web/admin/users/{id}/clear-email",
+            post(admin::clear_user_email),
+        )
         // -- commercial license (route table lives in src/commercial/) --
         .merge(crate::commercial::settings_page::router())
         // -- legacy redirects --

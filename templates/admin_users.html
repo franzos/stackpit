@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m %}
+
+{% block title %}{{ chrome.t("admin-users-title") }}{% endblock %}
+
+{% block sidebar_nav %}
+  {% call m::top_sidebar(chrome, "") %}
+  {% endcall %}
+{% endblock %}
+
+{% block breadcrumbs %}
+  <span class="breadcrumb-sep">›</span>
+  <span>{{ chrome.t("admin-breadcrumb-admin") }}</span>
+  <span class="breadcrumb-sep">›</span>
+  <span>{{ chrome.t("admin-users-heading") }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>{{ chrome.t("admin-users-heading") }}</h1>
+      <p class="text-muted text-[13px] mt-1">{{ chrome.t("admin-users-subtitle") }}</p>
+    </div>
+  </div>
+
+  {% if users.items.is_empty() %}
+    <div class="card">
+      <p class="empty">{{ chrome.t("admin-users-empty") }}</p>
+    </div>
+  {% else %}
+    <div class="card overflow-hidden">
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>{{ chrome.t("admin-users-col-id") }}</th>
+              <th>{{ chrome.t("admin-users-col-issuer") }}</th>
+              <th>{{ chrome.t("admin-users-col-subject") }}</th>
+              <th>{{ chrome.t("admin-users-col-email") }}</th>
+              <th>{{ chrome.t("admin-users-col-name") }}</th>
+              <th>{{ chrome.t("admin-users-col-last-seen") }}</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for u in users.items %}
+              <tr>
+                <td class="text-muted text-mono">{{ chrome.t("admin-id-prefix") }} {{ u.user_id }}</td>
+                <td class="text-mono"><bdi>{{ u.iss }}</bdi></td>
+                <td class="text-mono"><bdi>{{ u.sub }}</bdi></td>
+                <td>{% match u.email %}{% when Some with (e) %}<bdi>{{ e }}</bdi>{% when None %}<span class="text-muted">-</span>{% endmatch %}</td>
+                <td>{% match u.name %}{% when Some with (n) %}<bdi>{{ n }}</bdi>{% when None %}<span class="text-muted">-</span>{% endmatch %}</td>
+                <td class="text-muted">{% match u.last_seen %}{% when Some with (ts) %}{{ ts|format_ts }}{% when None %}-{% endmatch %}</td>
+                <td>
+                  {% if u.email.is_some() %}
+                    <form method="post" action="/web/admin/users/{{ u.user_id }}/clear-email">
+                      <input type="hidden" name="csrf_token" value="{{ chrome.csrf_token }}">
+                      <button type="submit" class="btn btn-danger">{{ chrome.t("admin-users-clear-email") }}</button>
+                    </form>
+                  {% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% call m::pagination(chrome, users, "/web/admin/users", "", "", chrome.t("admin-users-pagination-label"), chrome.tv_count("admin-users-count", users.total as i64)) %}
+    {% endcall %}
+  {% endif %}
+
+  <div class="mt-4">
+    <a href="/web/admin/unassigned" class="breadcrumb-link text-[13px]">{{ chrome.t("admin-nav-unassigned") }}</a>
+  </div>
+{% endblock %}

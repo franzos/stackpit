@@ -6,6 +6,8 @@ use sqlx::Row;
 
 use crate::db::{sql, DbPool};
 
+use super::types::{Page, PagedResult};
+
 #[derive(Debug, Clone)]
 pub struct UserRow {
     pub user_id: i64,
@@ -124,6 +126,58 @@ pub async fn get_preferred_language(pool: &DbPool, user_id: i64) -> Result<Optio
     Ok(row.and_then(|r| r.get::<Option<String>, _>("preferred_language")))
 }
 
+#[derive(Debug, Clone)]
+pub struct UserListItem {
+    pub user_id: i64,
+    pub iss: String,
+    pub sub: String,
+    pub email: Option<String>,
+    pub name: Option<String>,
+    pub last_seen: Option<i64>,
+}
+
+/// Ordered by `user_id`: NULL `last_seen` sorts differently per backend.
+pub async fn list_users(pool: &DbPool, page: &Page) -> Result<PagedResult<UserListItem>> {
+    let total: i64 = sqlx::query(sql!("SELECT COUNT(*) FROM users"))
+        .fetch_one(pool)
+        .await?
+        .get::<i64, _>(0);
+
+    let rows = sqlx::query(sql!(
+        "SELECT user_id, iss, sub, email, name, last_seen FROM users \
+         ORDER BY user_id DESC LIMIT ?1 OFFSET ?2"
+    ))
+    .bind(page.limit as i64)
+    .bind(page.offset as i64)
+    .fetch_all(pool)
+    .await?;
+
+    let items = rows
+        .iter()
+        .map(|r| UserListItem {
+            user_id: r.get("user_id"),
+            iss: r.get("iss"),
+            sub: r.get("sub"),
+            email: r.get("email"),
+            name: r.get("name"),
+            last_seen: r.get("last_seen"),
+        })
+        .collect();
+
+    Ok(PagedResult::from_page(items, total, page))
+}
+
+/// Returns true when a row changed.
+pub async fn clear_email(pool: &DbPool, user_id: i64) -> Result<bool> {
+    let res = sqlx::query(sql!(
+        "UPDATE users SET email = NULL WHERE user_id = ?1 AND email IS NOT NULL"
+    ))
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +214,68 @@ mod tests {
 
         // Absent user reads as None, not an error.
         assert_eq!(get_preferred_language(&pool, 999_999).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn list_users_pages_newest_first() {
+        let pool = crate::db::open_test_pool().await;
+        let mut ids = Vec::new();
+        for sub in ["sub-1", "sub-2", "sub-3"] {
+            let u = upsert_from_oidc(&pool, "https://idp", sub, None, None)
+                .await
+                .unwrap();
+            ids.push(u.user_id);
+        }
+
+        let page = Page::new(Some(1), Some(1));
+        let res = list_users(&pool, &page).await.unwrap();
+        assert_eq!(res.total, 3);
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].user_id, ids[1]);
+        assert_eq!(res.items[0].sub, "sub-2");
+        assert!(res.items[0].last_seen.is_some());
+        assert!(res.has_prev());
+        assert!(res.has_next());
+    }
+
+    #[tokio::test]
+    async fn clear_email_nulls_address_and_keeps_identity() {
+        let pool = crate::db::open_test_pool().await;
+        let user = upsert_from_oidc(&pool, "https://idp", "sub-clear", Some("c@x"), None)
+            .await
+            .unwrap();
+
+        assert!(clear_email(&pool, user.user_id).await.unwrap());
+        let after = find_by_iss_sub(&pool, "https://idp", "sub-clear")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.user_id, user.user_id);
+        assert_eq!(after.email, None);
+
+        assert!(!clear_email(&pool, user.user_id).await.unwrap());
+        assert!(!clear_email(&pool, 999_999).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn clear_email_frees_address_for_new_identity() {
+        let pool = crate::db::open_test_pool().await;
+        let a = upsert_from_oidc(&pool, "https://idp", "sub-a", Some("a@x"), None)
+            .await
+            .unwrap();
+
+        assert!(
+            upsert_from_oidc(&pool, "https://idp", "sub-b", Some("a@x"), None)
+                .await
+                .is_err()
+        );
+
+        assert!(clear_email(&pool, a.user_id).await.unwrap());
+        let b = upsert_from_oidc(&pool, "https://idp", "sub-b", Some("a@x"), None)
+            .await
+            .unwrap();
+        assert_eq!(b.email.as_deref(), Some("a@x"));
+        assert_ne!(b.user_id, a.user_id);
     }
 
     #[tokio::test]

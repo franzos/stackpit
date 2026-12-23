@@ -2,7 +2,8 @@
 
 use serde_json::Value;
 
-use crate::ingest::text::strip_nul;
+use crate::ingest::envelope::MAX_DURATION_MS;
+use crate::ingest::text::{clean_text, clean_text_max};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpanFields {
@@ -28,6 +29,13 @@ pub struct EmbeddedSpan {
 
 /// Cap on embedded child spans extracted from a single transaction payload.
 pub(crate) const MAX_EMBEDDED_SPANS: usize = 1000;
+
+/// Relay's limit on a span op.
+pub(crate) const MAX_OP_CHARS: usize = 128;
+const MAX_DESCRIPTION_CHARS: usize = 8192;
+
+/// Bound on client timestamps in seconds (year ~5138).
+const MAX_TIMESTAMP_SECS: f64 = 1e11;
 
 /// Pull child spans out of an already-parsed transaction payload (capped).
 /// Spans without a `span_id` are skipped: they can't be deduplicated.
@@ -93,15 +101,16 @@ pub fn extract_span_fields(payload: &[u8]) -> SpanFields {
 }
 
 /// Seconds since the epoch from either form the SDKs send: a float, or an
-/// RFC 3339 string (sentry-native).
+/// RFC 3339 string (sentry-native). `None` outside ±[`MAX_TIMESTAMP_SECS`].
 pub(crate) fn timestamp_secs(v: &Value) -> Option<f64> {
-    match v {
+    let secs = match v {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
             .ok()
             .map(|t| t.timestamp_micros() as f64 / 1_000_000.0),
         _ => None,
-    }
+    };
+    secs.filter(|s| s.abs() < MAX_TIMESTAMP_SECS)
 }
 
 /// Extract span fields from an already-parsed JSON object (standalone span or
@@ -111,7 +120,9 @@ pub(crate) fn extract_span_fields_from_value(v: &Value) -> SpanFields {
     let end_f = v.get("timestamp").and_then(timestamp_secs);
 
     let duration_ms = match (end_f, start_f) {
-        (Some(end), Some(start)) => Some(((end - start) * 1000.0) as i64),
+        (Some(end), Some(start)) => {
+            Some((((end - start) * 1000.0) as i64).clamp(-MAX_DURATION_MS, MAX_DURATION_MS))
+        }
         _ => None,
     };
     let start_ms = start_f.map(|s| (s * 1000.0).round() as i64);
@@ -134,14 +145,20 @@ pub(crate) fn extract_span_fields_from_value(v: &Value) -> SpanFields {
             .get("parent_span_id")
             .and_then(|v| v.as_str())
             .and_then(crate::ingest::ids::sanitize_id),
-        op: v.get("op").and_then(|v| v.as_str()).map(strip_nul),
-        description: v.get("description").and_then(|v| v.as_str()).map(strip_nul),
+        op: v
+            .get("op")
+            .and_then(|v| v.as_str())
+            .map(|s| clean_text_max(s, MAX_OP_CHARS)),
+        description: v
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|s| clean_text_max(s, MAX_DESCRIPTION_CHARS)),
         status: v
             .get("status")
             .or_else(|| v.get("data").and_then(|d| d.get("status")))
             .and_then(|v| {
                 v.as_str()
-                    .map(strip_nul)
+                    .map(clean_text)
                     .or_else(|| v.as_u64().map(span_status_from_code))
                     .or_else(|| v.as_i64().map(|code| span_status_from_code(code as u64)))
             }),
@@ -184,6 +201,48 @@ mod tests {
         assert_eq!(fields.op.as_deref(), Some("db.query"));
         assert_eq!(fields.description.as_deref(), Some("SELECT 1"));
         assert_eq!(fields.status.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn span_text_is_capped() {
+        use crate::ingest::text::MAX_TEXT_CHARS;
+        let long = "é".repeat(MAX_DESCRIPTION_CHARS + 1);
+        let span = json!({"op": long, "description": long, "status": long});
+        let fields = extract_span_fields_from_value(&span);
+        let chars = |s: Option<String>| s.unwrap().chars().count();
+        assert_eq!(chars(fields.op), MAX_OP_CHARS);
+        assert_eq!(chars(fields.description), MAX_DESCRIPTION_CHARS);
+        assert_eq!(chars(fields.status), MAX_TEXT_CHARS);
+
+        let nested = json!({"data": {"status": long}});
+        let fields = extract_span_fields_from_value(&nested);
+        assert_eq!(chars(fields.status), MAX_TEXT_CHARS);
+    }
+
+    #[test]
+    fn huge_start_timestamp_yields_no_start() {
+        for start in [json!(1e300), json!(-1e300), json!(1e11), json!(-1e11)] {
+            let span = json!({"start_timestamp": start, "timestamp": 1_700_000_000.0});
+            let fields = extract_span_fields_from_value(&span);
+            assert_eq!(fields.start_ms, None, "{start}");
+            assert_eq!(fields.duration_ms, None, "{start}");
+
+            let txn = json!({"transaction": "/t", "start_timestamp": start, "timestamp": 1_700_000_000.0})
+                .to_string();
+            let mut event = crate::ingest::models::StorableEvent::test_default("t1");
+            crate::ingest::envelope::extract_fields_for_test(
+                txn.as_bytes(),
+                &crate::ingest::models::ItemType::Transaction,
+                &mut event,
+            );
+            assert_eq!(event.start_ms, None, "{start}");
+            assert_eq!(event.duration_ms, None, "{start}");
+        }
+
+        let span = json!({"start_timestamp": -9e10, "timestamp": 9e10});
+        let fields = extract_span_fields_from_value(&span);
+        assert_eq!(fields.start_ms, Some(-90_000_000_000_000));
+        assert_eq!(fields.duration_ms, Some(MAX_DURATION_MS));
     }
 
     #[test]

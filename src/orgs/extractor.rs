@@ -211,6 +211,19 @@ impl ActiveOrg {
             .collect()
     }
 
+    /// The orgs this caller may delete from on a cross-org page. `None` is the
+    /// superuser's "every org"; an empty list entitles the caller to nothing.
+    pub fn owned_org_ids(&self) -> Option<Vec<i64>> {
+        self.role?;
+        Some(
+            self.memberships
+                .iter()
+                .filter(|(id, role)| *id != SYSTEM_ORG_ID && *role == Role::Owner)
+                .map(|(id, _)| *id)
+                .collect(),
+        )
+    }
+
     /// Test/bootstrap constructor for a caller with known memberships.
     #[cfg(test)]
     pub fn with_memberships(

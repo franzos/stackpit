@@ -693,24 +693,48 @@ pub enum DeleteOrgOutcome {
     NotDeletable,
 }
 
+/// False for the system org, personal orgs and orgs that don't exist.
+async fn is_deletable(pool: &DbPool, org_id: i64) -> Result<bool> {
+    let org = get_org(pool, org_id).await?;
+    Ok(org_id != SYSTEM_ORG_ID && org.is_some_and(|o| !o.is_personal))
+}
+
+async fn org_project_ids<'c, E>(executor: E, org_id: i64) -> Result<Vec<i64>>
+where
+    E: sqlx::Executor<'c, Database = crate::db::Db>,
+{
+    Ok(
+        sqlx::query_scalar(sql!("SELECT project_id FROM projects WHERE org_id = ?1"))
+            .bind(org_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+/// Archive every project of an org [`delete_org_guarded`] would delete, so ingest stops filling them. Returns their ids.
+pub async fn archive_org_projects(pool: &DbPool, org_id: i64) -> Result<Vec<i64>> {
+    if !is_deletable(pool, org_id).await? {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(sql!(
+        "UPDATE projects SET status = 'archived' WHERE org_id = ?1 RETURNING project_id"
+    ))
+    .bind(org_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Hard-delete a Native or Forseti org and all it owns; refuses system and personal orgs.
 pub async fn delete_org_guarded(pool: &DbPool, org_id: i64) -> Result<DeleteOrgOutcome> {
-    let Some(org) = get_org(pool, org_id).await? else {
-        return Ok(DeleteOrgOutcome::NotDeletable);
-    };
-    if org_id == SYSTEM_ORG_ID || org.is_personal {
+    if !is_deletable(pool, org_id).await? {
         return Ok(DeleteOrgOutcome::NotDeletable);
     }
 
     // Chunked pre-pass outside the tx keeps the write-lock hold short; the
     // unconditional in-tx deletes below sweep any stragglers. Safe because the
     // refusal guard above already passed.
-    let prepass_rows = sqlx::query(sql!("SELECT project_id FROM projects WHERE org_id = ?1"))
-        .bind(org_id)
-        .fetch_all(pool)
-        .await?;
-    for row in &prepass_rows {
-        crate::queries::projects::prechunk_project_data(pool, row.get("project_id")).await?;
+    for pid in org_project_ids(pool, org_id).await? {
+        crate::queries::projects::prechunk_project_data(pool, pid).await?;
     }
 
     let mut tx = crate::db::begin_write(pool).await?;
@@ -731,11 +755,7 @@ pub async fn delete_org_guarded(pool: &DbPool, org_id: i64) -> Result<DeleteOrgO
     .await? as u64;
 
     // Per-project cascade (reuses the single source of truth for project-scoped tables).
-    let project_rows = sqlx::query(sql!("SELECT project_id FROM projects WHERE org_id = ?1"))
-        .bind(org_id)
-        .fetch_all(&mut *tx)
-        .await?;
-    let project_ids: Vec<i64> = project_rows.iter().map(|r| r.get("project_id")).collect();
+    let project_ids = org_project_ids(&mut *tx, org_id).await?;
     let projects = project_ids.len() as u64;
     for pid in &project_ids {
         crate::queries::projects::delete_project_in_tx(&mut tx, *pid).await?;
@@ -2718,5 +2738,39 @@ mod tests {
                  add it (and a delete case) or it will orphan rows"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn archive_org_projects_spares_orgs_that_are_not_deletable() {
+        let pool = crate::db::open_test_pool().await;
+        let u = crate::queries::users::upsert_from_oidc(&pool, "iss", "arch-1", None, None)
+            .await
+            .unwrap();
+        let personal = ensure_personal_org(&pool, u.user_id).await.unwrap();
+        let native = create_native_org(&pool, u.user_id, "arch-org", "Arch")
+            .await
+            .unwrap();
+        for (project_id, org_id) in [(7201i64, SYSTEM_ORG_ID), (7202, personal), (7203, native)] {
+            sqlx::query(sql!(
+                "INSERT INTO projects (project_id, status, source, org_id) VALUES (?1, 'active', 'manual', ?2)"
+            ))
+            .bind(project_id)
+            .bind(org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let mut archived = Vec::new();
+        for org_id in [SYSTEM_ORG_ID, personal, native] {
+            archived.extend(archive_org_projects(&pool, org_id).await.unwrap());
+        }
+        assert_eq!(archived, [7203]);
+        let stored: Vec<i64> =
+            sqlx::query_scalar("SELECT project_id FROM projects WHERE status = 'archived'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, [7203]);
     }
 }

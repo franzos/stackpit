@@ -105,6 +105,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backfilled_issue_without_level_is_error() {
+        let pool = open_test_db().await;
+        insert_test_event(&pool, "evt-1", 1, 100, None, None, Some("boom")).await;
+
+        run(&pool).await.unwrap();
+
+        let level: Option<String> = sqlx::query_scalar(sql!("SELECT level FROM issues"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(level.as_deref(), Some("error"));
+    }
+
+    #[tokio::test]
     async fn backfill_terminates_with_unfingerprintable_rows() {
         let pool = open_test_db().await;
         insert_test_event(&pool, "evt-1", 1, 100, None, Some("error"), Some("boom")).await;

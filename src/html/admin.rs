@@ -1,5 +1,6 @@
 use askama::Template;
 use axum::extract::{Extension, Form, Path, Query, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect};
 use serde::Deserialize;
 use stackpit_auth::AuthContext;
@@ -10,8 +11,9 @@ use crate::html::filters;
 use crate::html::utils::Chrome;
 use crate::html::{render_template, HtmlError};
 use crate::orgs::extractor::{require_superuser, ActiveOrg};
+use crate::orgs::SYSTEM_ORG_ID;
 use crate::queries::orgs::{list_non_system_orgs, OrgSummary};
-use crate::queries::projects::{list_unassigned_projects, reassign_project, UnassignedProject};
+use crate::queries::projects::{list_unassigned_projects, move_project_to_org, UnassignedProject};
 use crate::queries::types::{PagedResult, Pagination};
 use crate::queries::users::{clear_email, list_users, UserListItem};
 use crate::server::AppState;
@@ -47,7 +49,7 @@ pub struct AssignForm {
     org_id: i64,
 }
 
-/// `POST /web/admin/projects/{id}/assign`: superuser-only; moves a project to the given org.
+/// `POST /web/admin/projects/{id}/assign`: superuser-only; moves a project from the system org to the given org.
 pub async fn assign_project(
     State(state): State<AppState>,
     active: ActiveOrg,
@@ -57,7 +59,9 @@ pub async fn assign_project(
     if let Err(r) = require_superuser(&active) {
         return Ok(r);
     }
-    reassign_project(&state.writer_pool, project_id, form.org_id).await?;
+    if !move_project_to_org(&state.writer_pool, project_id, SYSTEM_ORG_ID, form.org_id).await? {
+        return Err(HtmlError(StatusCode::NOT_FOUND, "Project not found".into()));
+    }
     Ok(Redirect::to("/web/admin/unassigned").into_response())
 }
 
@@ -233,6 +237,10 @@ mod router_tests {
                 "/web/admin/users/{id}/clear-email",
                 post(super::clear_user_email),
             )
+            .route(
+                "/web/admin/projects/{id}/assign",
+                post(super::assign_project),
+            )
             .layer(axum::middleware::from_fn(
                 move |mut req: Request<Body>, next: axum::middleware::Next| {
                     req.extensions_mut().insert(active.clone());
@@ -297,5 +305,47 @@ mod router_tests {
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(resp.headers()[header::LOCATION], "/web/admin/users");
         assert_eq!(email_of(&pool, "alice").await, None);
+    }
+
+    #[tokio::test]
+    async fn assigning_moves_rules_digests_and_links() {
+        use crate::orgs::SYSTEM_ORG_ID;
+        use crate::queries::{projects, test_helpers};
+        let pool = crate::db::open_test_pool().await;
+        projects::upsert_synced_project(&pool, 510, "svc", SYSTEM_ORG_ID as u64)
+            .await
+            .unwrap();
+        test_helpers::insert_alerting_rows(&pool, 510, SYSTEM_ORG_ID).await;
+        let mut orgs = Vec::new();
+        for slug in ["team", "other"] {
+            let id = projects::upsert_organization(&pool, slug, None)
+                .await
+                .unwrap();
+            orgs.push(id as i64);
+        }
+        let (state, _chans) = AppState::for_test(pool.clone());
+        let app = app(state, ActiveOrg::bare(SYSTEM_ORG_ID, None));
+        let assign = |org_id: i64| {
+            app.clone().oneshot(
+                Request::post("/web/admin/projects/510/assign")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("org_id={org_id}")))
+                    .unwrap(),
+            )
+        };
+
+        let team = orgs[0];
+        assert_eq!(assign(team).await.unwrap().status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            test_helpers::alerting_rows(&pool, 510).await,
+            (team, team, team, 0)
+        );
+
+        let again = assign(orgs[1]).await.unwrap();
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            test_helpers::alerting_rows(&pool, 510).await,
+            (team, team, team, 0)
+        );
     }
 }

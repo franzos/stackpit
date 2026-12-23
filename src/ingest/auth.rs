@@ -41,7 +41,9 @@ pub fn extract_from_dsn(dsn: &str) -> Option<(SentryAuth, u64)> {
     let without_scheme = dsn
         .strip_prefix("https://")
         .or_else(|| dsn.strip_prefix("http://"))?;
-    let (key, rest) = without_scheme.split_once('@')?;
+    let (userinfo, rest) = without_scheme.split_once('@')?;
+    // Legacy DSNs are `key:secret@host`.
+    let key = userinfo.split(':').next()?;
     let project_str = rest.rsplit('/').find(|s| !s.is_empty())?;
     let project_id: u64 = project_str.parse().ok()?;
     Some((
@@ -571,6 +573,13 @@ mod tests {
     #[test]
     fn extract_from_dsn_trailing_slash() {
         let (auth, project_id) = extract_from_dsn("https://key@host/42/").unwrap();
+        assert_eq!(auth.sentry_key, "key");
+        assert_eq!(project_id, 42);
+    }
+
+    #[test]
+    fn dsn_key_drops_the_legacy_secret() {
+        let (auth, project_id) = extract_from_dsn("https://key:secret@host:9000/42").unwrap();
         assert_eq!(auth.sentry_key, "key");
         assert_eq!(project_id, 42);
     }

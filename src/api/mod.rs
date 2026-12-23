@@ -19,10 +19,9 @@ pub mod sourcemaps;
 /// `Json<_>` buffers the body before the handler checks the API key.
 const JSON_BODY_LIMIT: usize = 1024 * 1024;
 
-/// Sentry-compatible API routes (releases, sourcemaps) with per-project API key auth.
+/// Sentry-compatible API routes (projects, releases) with per-project API key auth.
 /// Registered without trailing slashes; `NormalizePathLayer` (see `server.rs`) trims
 /// the trailing slash Sentry SDKs send so both forms match.
-/// `chunk-upload` sits after the `route_layer` so it keeps the 64 MiB limit from `server.rs`.
 pub fn sentry_api_routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -45,6 +44,13 @@ pub fn sentry_api_routes() -> Router<AppState> {
             "/api/0/projects/{org}/{project_slug}/releases/{version}",
             put(releases::update_project_scoped),
         )
+        .route_layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
+}
+
+/// Source map upload routes, apart from [`sentry_api_routes`] because they get a longer timeout.
+/// `chunk-upload` sits after the `route_layer` so it keeps the 64 MiB limit from `server.rs`.
+pub fn sentry_upload_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/0/organizations/{org}/artifactbundle/assemble",
             post(sourcemaps::assemble),
@@ -99,7 +105,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Validate an API key from the Authorization header.
-/// Returns the associated project_id on success, or a 401 error.
+/// Returns the associated project_id, a 401 for a bad key, or a 500 when the lookup fails.
 pub async fn validate_api_key(
     pool: &DbPool,
     headers: &HeaderMap,
@@ -131,8 +137,7 @@ pub async fn validate_api_key(
     let hash_bytes = Sha256::digest(token.as_bytes());
     let hash_hex = hex::encode(hash_bytes);
 
-    // Equalizes only the in-process compare across hit/miss/error so the error
-    // arm doesn't present a third timing profile. Does NOT mask the DB lookup,
+    // Equalizes only the in-process compare across hit/miss. Does NOT mask the DB lookup,
     // which dominates and isn't constant-time; keys are `spk_` plus 128 random
     // bits, so a compare-timing oracle isn't practically exploitable regardless.
     let dummy = Sha256::digest(b"stackpit-dummy-api-key-for-timing");
@@ -153,10 +158,7 @@ pub async fn validate_api_key(
             let _equal: bool = hash_slice.ct_eq(dummy_slice).into();
             Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid API key"))
         }
-        Err(_) => {
-            let _equal: bool = hash_slice.ct_eq(dummy_slice).into();
-            Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid API key"))
-        }
+        Err(e) => Err(ApiError::internal(e)),
     }
 }
 
@@ -213,5 +215,30 @@ pub(crate) async fn resolve_issue_project(
     match visible.len() {
         1 => Ok(visible.pop().expect("one element")),
         _ => Err(ApiError::not_found("issue not found")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::response::IntoResponse;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn api_key_lookup_failure_is_500() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer spk_unknown".parse().unwrap());
+
+        let status = |e: ApiError| e.into_response().status();
+        let unknown = validate_api_key(&pool, &headers, "sourcemap").await;
+        assert_eq!(status(unknown.unwrap_err()), StatusCode::UNAUTHORIZED);
+
+        pool.close().await;
+        let failed = validate_api_key(&pool, &headers, "sourcemap").await;
+        assert_eq!(
+            status(failed.unwrap_err()),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

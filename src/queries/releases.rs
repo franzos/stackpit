@@ -49,18 +49,6 @@ impl ReleaseSort {
     }
 }
 
-/// Which projects have a specific release version deployed.
-pub async fn find_projects_by_version(pool: &DbPool, version: &str) -> Result<Vec<u64>> {
-    let rows = sqlx::query(sql!("SELECT project_id FROM releases WHERE version = ?1"))
-        .bind(version)
-        .fetch_all(pool)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| row.get::<i64, _>(0) as u64)
-        .collect())
-}
-
 /// Upsert a release, creating it or refreshing its fields.
 pub async fn upsert_release(
     pool: &DbPool,
@@ -185,25 +173,31 @@ pub async fn backfill_version_sort(pool: &DbPool) -> Result<u64> {
 ///
 /// `since_ts` bounds the window on `day_bucket`; the caller floors it to a day
 /// boundary because the rollup has no finer granularity. `None` means all time.
+/// `release` narrows to one release; sessions sent without one are stored as `''`.
 pub async fn get_release_health(
     pool: &DbPool,
     project_id: u64,
     since_ts: Option<i64>,
     sort: ReleaseHealthSort,
+    release: Option<&str>,
 ) -> Result<Vec<ReleaseHealth>> {
     use crate::ingest::models::HLL_REGISTER_COUNT;
     use simple_hll::HyperLogLog;
 
-    let rows = sqlx::query(sql!(
+    let mut qb = sqlx::QueryBuilder::<crate::db::Db>::new(
         "SELECT release, sessions_total, sessions_crashed, sessions_errored, sessions_abnormal,
                 users_hll, users_crashed_hll, has_aggregate
          FROM session_aggregates
-         WHERE project_id = ?1 AND day_bucket >= ?2"
-    ))
-    .bind(project_id as i64)
-    .bind(since_ts.unwrap_or(0))
-    .fetch_all(pool)
-    .await?;
+         WHERE project_id = ",
+    );
+    qb.push_bind(project_id as i64);
+    qb.push(" AND day_bucket >= ");
+    qb.push_bind(since_ts.unwrap_or(0));
+    if let Some(release) = release {
+        qb.push(" AND release = ");
+        qb.push_bind(release);
+    }
+    let rows = qb.build().fetch_all(pool).await?;
 
     struct Acc {
         total: u64,
@@ -638,7 +632,7 @@ fn push_releases_page(
 
     qb.push(" ORDER BY ");
     qb.push(sort.as_sql_ident());
-    qb.push(" LIMIT ");
+    qb.push(", r.id LIMIT ");
     qb.push_bind(page.limit as i64);
     qb.push(" OFFSET ");
     qb.push_bind(page.offset as i64);
@@ -715,7 +709,7 @@ mod tests {
 
     /// All-time health for a project, newest release first.
     async fn health_all(pool: &DbPool, project_id: u64) -> Vec<ReleaseHealth> {
-        get_release_health(pool, project_id, None, ReleaseHealthSort::Release)
+        get_release_health(pool, project_id, None, ReleaseHealthSort::Release, None)
             .await
             .unwrap()
     }
@@ -787,7 +781,7 @@ mod tests {
         assert_eq!(by_release, ["app@1.0.12", "app@1.0.10", "app@1.0.9"]);
 
         let by_sessions: Vec<String> =
-            get_release_health(&pool, 1, None, ReleaseHealthSort::Sessions)
+            get_release_health(&pool, 1, None, ReleaseHealthSort::Sessions, None)
                 .await
                 .unwrap()
                 .into_iter()
@@ -807,7 +801,7 @@ mod tests {
         let all = health_all(&pool, 1).await;
         assert_eq!(all.len(), 2, "unbounded window keeps both days");
 
-        let recent = get_release_health(&pool, 1, Some(day2), ReleaseHealthSort::Release)
+        let recent = get_release_health(&pool, 1, Some(day2), ReleaseHealthSort::Release, None)
             .await
             .unwrap();
         assert_eq!(recent.len(), 1);
@@ -1422,5 +1416,19 @@ mod tests {
             !plan.iter().any(|d| d.contains("count(DISTINCT)")),
             "{plan:#?}"
         );
+    }
+
+    #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+    #[tokio::test]
+    async fn version_sort_uses_c_collation() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let collation: Option<String> = sqlx::query_scalar(
+            "SELECT collation_name::text FROM information_schema.columns
+             WHERE table_name = 'releases' AND column_name = 'version_sort'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(collation.as_deref(), Some("C"));
     }
 }

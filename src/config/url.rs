@@ -49,13 +49,13 @@ pub(super) fn validate_issuer_url_scheme(issuer: &str) -> Result<()> {
             "auth.oauth.issuer_url is set to an empty string -- remove the key or set a real URL"
         );
     }
-    let Some(rest) = trimmed.strip_prefix("http://") else {
-        if trimmed.starts_with("https://") {
-            return Ok(());
-        }
+    if trimmed.starts_with("https://") {
+        return Ok(());
+    }
+    if !trimmed.starts_with("http://") {
         anyhow::bail!("auth.oauth.issuer_url must start with http:// or https://, got '{trimmed}'");
-    };
-    if is_loopback_host(rest) {
+    }
+    if is_loopback_url(trimmed) {
         return Ok(());
     }
     anyhow::bail!(
@@ -67,20 +67,21 @@ pub(super) fn validate_issuer_url_scheme(issuer: &str) -> Result<()> {
 
 /// `true` for an `http://` URL whose host is not loopback.
 pub(super) fn is_plain_http_remote(url: &str) -> bool {
-    url.trim()
-        .strip_prefix("http://")
-        .is_some_and(|rest| !is_loopback_host(rest))
+    let url = url.trim();
+    url.starts_with("http://") && !is_loopback_url(url)
 }
 
-/// `rest` is the URL after `scheme://`.
-fn is_loopback_host(rest: &str) -> bool {
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_only = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    // `host.containers.internal` is a loopback alias on Podman/Docker Desktop.
-    matches!(
-        host_only,
-        "localhost" | "127.0.0.1" | "[::1]" | "::1" | "host.containers.internal"
-    )
+fn is_loopback_url(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
+    };
+    match url.host() {
+        // `host.containers.internal` is a loopback alias on Podman/Docker Desktop.
+        Some(url::Host::Domain(host)) => matches!(host, "localhost" | "host.containers.internal"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 #[cfg(test)]
@@ -97,6 +98,40 @@ mod tests {
             "https://x",
         ] {
             assert!(!is_plain_http_remote(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn ipv6_loopback_without_a_port_is_loopback() {
+        for url in [
+            "http://[::1]",
+            "http://[::1]/",
+            "http://[::1]:4444",
+            "http://127.0.0.1",
+            "http://127.0.0.1:4444",
+            "http://127.0.0.2",
+            "http://localhost",
+            "http://localhost:4444/path",
+            "http://LOCALHOST",
+            "http://host.containers.internal:4444",
+        ] {
+            assert!(is_loopback_url(url), "{url}");
+            assert!(validate_issuer_url_scheme(url).is_ok(), "{url}");
+            assert!(!is_plain_http_remote(url), "{url}");
+        }
+        for url in [
+            "http://localhost.evil.test",
+            "http://127.0.0.1.evil.test",
+            "http://localhost@evil.test",
+            "http://localhost:x@evil.test",
+            "http://[::1]:x@evil.test",
+            "http://0.0.0.0",
+            "http://[::]",
+            "http://[::1",
+        ] {
+            assert!(!is_loopback_url(url), "{url}");
+            assert!(validate_issuer_url_scheme(url).is_err(), "{url}");
+            assert!(is_plain_http_remote(url), "{url}");
         }
     }
 }

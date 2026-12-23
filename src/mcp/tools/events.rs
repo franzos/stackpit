@@ -62,14 +62,14 @@ pub(super) fn latest_output() -> Value {
             "sdk": { "type": ["string", "null"] },
             "exceptions": {
                 "type": "array",
-                "description": "Outermost exception first.",
+                "description": "Oldest first; the last one is the one that was raised.",
                 "items": schema_object(
                     json!({
                         "type": prop("string", "Exception class."),
                         "value": prop("string", "Exception message."),
                         "mechanism_type": { "type": ["string", "null"] },
                         "mechanism_handled": { "type": ["boolean", "null"] },
-                        "frames_total": prop("integer", "Frames before truncation."),
+                        "frames_total": prop("integer", "Frames kept, at most 250."),
                         "frames": {
                             "type": "array",
                             "description": "Top of stack first, truncated to head and tail.",
@@ -276,7 +276,7 @@ pub(super) fn search_input() -> Value {
             "trace_id": prop("string", "Only events on this trace. A prefix of the id works too."),
             "item_type": prop(
                 "string",
-                "Only items of this kind, e.g. `event`, `transaction`, `log` or `span`.",
+                "Only items of this kind, e.g. `event`, `transaction`, `session`, `check_in`.",
             ),
             "project_id": prop("integer", "Narrow to one project. Must be a project you can reach."),
             "sort": {
@@ -347,7 +347,8 @@ pub(super) async fn search_events(
         query: opt_str_arg(args, "query")?.map(str::to_string),
         sort: sort.map(str::to_string),
         item_type: opt_str_arg(args, "item_type")?.map(str::to_string),
-        trace_id: opt_str_arg(args, "trace_id")?.map(str::to_string),
+        trace_id: opt_str_arg(args, "trace_id")?.and_then(crate::html::utils::parse_trace),
+        monitor_slug: None,
         since_ts: None,
     };
     let limit = clamp_limit(opt_u64_arg(args, "limit")?);
@@ -765,6 +766,75 @@ mod tests {
         .unwrap();
         assert_eq!(out["total"], 0);
         assert_eq!(out["events"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn search_events_normalises_the_trace_id() {
+        let pool = crate::db::open_test_pool().await;
+        let org = seed_org(&pool, "search-trace").await;
+        seed_project(&pool, 6215, org, "search-trace").await;
+        insert_test_event(&pool, "ev-trace", 6215, 100, None, None, None).await;
+        sqlx::query(
+            "UPDATE events SET trace_id = 'aabbccddeeff00112233445566778899' WHERE event_id = 'ev-trace'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for trace in ["AABBCCDDEEFF00112233445566778899", " AABBCCDD "] {
+            let principal = McpPrincipal::for_test(SCOPE_EVENTS_READ, vec![(org, Role::Owner)]);
+            let out = call(
+                &pool,
+                principal,
+                "search_events",
+                json!({ "trace_id": trace }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["total"], 1, "{trace:?}");
+        }
+    }
+
+    #[test]
+    fn search_events_only_suggests_item_types_the_events_table_holds() {
+        use crate::ingest::models::{ItemType, StorageBucket};
+
+        let schema = super::search_input();
+        let text = schema["properties"]["item_type"]["description"]
+            .as_str()
+            .unwrap();
+        let named: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
+        assert!(!named.is_empty(), "{text}");
+        for name in named {
+            let item_type: ItemType = name.parse().unwrap();
+            assert_eq!(item_type.as_str(), name);
+            assert_eq!(item_type.storage_bucket(), StorageBucket::Events, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_raised_exception_comes_last_as_the_schema_says() {
+        let pool = crate::db::open_test_pool().await;
+        let payload = json!({ "exception": { "values": [
+            { "type": "KeyError", "value": "cause" },
+            { "type": "RuntimeError", "value": "raised" },
+        ] } });
+        let org = setup(&pool, "events-order", 6002, payload).await;
+        let principal = McpPrincipal::for_test(SCOPE_EVENTS_READ, vec![(org, Role::Owner)]);
+        let out = call(
+            &pool,
+            principal,
+            "get_event",
+            json!({ "event_id": "e-rich" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["exceptions"][0]["type"], "KeyError");
+        assert_eq!(out["exceptions"][1]["type"], "RuntimeError");
+        assert_eq!(
+            super::latest_output()["properties"]["exceptions"]["description"],
+            "Oldest first; the last one is the one that was raised."
+        );
     }
 
     // Zero memberships must produce an empty result, not an unscoped one:

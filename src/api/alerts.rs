@@ -89,15 +89,9 @@ pub async fn create_rule(
 ) -> Result<impl IntoResponse, ApiError> {
     require_org_owner(&active).map_err(|_| ApiError::new(StatusCode::FORBIDDEN, "forbidden"))?;
     if let Some(pid) = body.project_id {
-        if active.role.is_some() {
-            crate::queries::orgs::assert_project_in_org(
-                &state.pool,
-                pid as i64,
-                active.session_org_id,
-            )
+        crate::queries::orgs::assert_project_in_org(&state.pool, pid as i64, active.session_org_id)
             .await
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "project not in org"))?;
-        }
     }
     let id = queries::alerts::create_alert_rule(
         &state.writer_pool,
@@ -205,15 +199,9 @@ pub async fn create_digest(
 ) -> Result<impl IntoResponse, ApiError> {
     require_org_owner(&active).map_err(|_| ApiError::new(StatusCode::FORBIDDEN, "forbidden"))?;
     if let Some(pid) = body.project_id {
-        if active.role.is_some() {
-            crate::queries::orgs::assert_project_in_org(
-                &state.pool,
-                pid as i64,
-                active.session_org_id,
-            )
+        crate::queries::orgs::assert_project_in_org(&state.pool, pid as i64, active.session_org_id)
             .await
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "project not in org"))?;
-        }
     }
     let id = queries::alerts::create_digest_schedule(
         &state.writer_pool,
@@ -352,5 +340,37 @@ mod tests {
             .await
             .into_response();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn superuser_rule_for_a_foreign_project_is_refused() {
+        let pool = crate::db::open_test_pool().await;
+        crate::queries::test_helpers::insert_foreign_project(&pool, 42).await;
+        let (state, _chans) = AppState::for_test(pool.clone());
+
+        let rule = create_rule(
+            ActiveOrg::bare(1, None),
+            State(state.clone()),
+            Json(CreateAlertRuleBody {
+                project_id: Some(42),
+                ..rule_body()
+            }),
+        )
+        .await
+        .into_response();
+        let digest = create_digest(
+            ActiveOrg::bare(1, None),
+            State(state),
+            Json(CreateDigestBody {
+                project_id: Some(42),
+                interval_secs: 3600,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(
+            (rule.status(), digest.status()),
+            (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST)
+        );
     }
 }

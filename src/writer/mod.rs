@@ -96,7 +96,8 @@ pub async fn spawn(
     // single owner (no cross-writer contention) and insert workers scale.
     #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
     {
-        let (agg_tx, agg_rx) = tokio::sync::mpsc::channel::<Accumulators>(256);
+        // Rollups are outside the queued-byte budget, so only a few batches may wait.
+        let (agg_tx, agg_rx) = tokio::sync::mpsc::channel::<Accumulators>(4);
         for i in 0..writers {
             let (tx, rx) = tokio::sync::mpsc::channel::<WriteMsg>(capacity);
             senders.push(tx);
@@ -566,6 +567,24 @@ mod tests {
         assert!(flush::flush_batch_insert_only(pool, &mut batch)
             .await
             .is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nan_metric_does_not_fail_the_batch() {
+        let pool = test_pool().await;
+        let mut metric = make_event("m1");
+        metric.item_type = crate::ingest::models::ItemType::Metric;
+        metric.payload = b"x:nan|c\ny:2|c".to_vec();
+        let mut other = make_event("e1");
+        other.project_id = 2;
+        flush_msgs(&pool, vec![WriteMsg::Event(metric), WriteMsg::Event(other)]).await;
+
+        assert!(db::get_event(&pool, "e1").await.unwrap().is_some());
+        let rows: Vec<(String, f64)> = sqlx::query_as("SELECT mri, value FROM metrics")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![("counter:custom/y@none".to_string(), 2.0)]);
     }
 
     fn event_with_attachment(

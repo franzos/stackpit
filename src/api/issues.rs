@@ -38,14 +38,15 @@ pub async fn list_for_project(
     crate::orgs::extractor::require_project_scope(&active, &pool, project_id as i64)
         .await
         .map_err(|_| ApiError::not_found("not found"))?;
+    let non_empty = |s: Option<String>| s.filter(|s| !s.is_empty());
     let filter = IssueFilter {
-        level: params.level,
-        status: params.status,
-        query: params.query,
+        level: non_empty(params.level),
+        status: non_empty(params.status),
+        query: non_empty(params.query),
         sort: None,
         item_type: None,
         release: None,
-        environment: params.environment,
+        environment: non_empty(params.environment),
         tag: None,
     };
     let page = params.page.page();
@@ -95,8 +96,12 @@ pub async fn update_status(
 
 #[cfg(test)]
 mod tests {
+    use axum::extract::{Path, Query};
+    use axum::response::IntoResponse;
+
     use crate::api::resolve_issue_project;
     use crate::db::sql;
+    use crate::extractors::ReadPool;
     use crate::orgs::extractor::{require_owner, require_project_scope, ActiveOrg, ProjectScope};
     use crate::orgs::Role;
     use crate::queries::test_helpers::insert_test_issue;
@@ -127,6 +132,43 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn blank_list_params_are_no_filter() {
+        let pool = crate::db::open_test_pool().await;
+        let org = insert_org(&pool, "iss-blank").await;
+        insert_project(&pool, 6021, org).await;
+        insert_test_issue(
+            &pool,
+            "iss-fp-blank",
+            6021,
+            Some("boom"),
+            Some("error"),
+            100,
+            100,
+            1,
+            "unresolved",
+        )
+        .await;
+
+        for qs in ["status=", "level=", "query=", "environment="] {
+            let resp = super::list_for_project(
+                ActiveOrg::with_memberships(org, Some(Role::Member), vec![(org, Role::Member)]),
+                ReadPool(pool.clone()),
+                Path(6021),
+                Query(serde_urlencoded::from_str(qs).unwrap()),
+            )
+            .await
+            .ok()
+            .expect("the list loads")
+            .into_response();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["total"], 1, "{qs}");
+        }
     }
 
     fn scope(role: Option<Role>) -> ProjectScope {

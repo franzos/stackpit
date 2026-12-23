@@ -23,6 +23,9 @@
     </div>
   </div>
 
+  {% call m::flash_banner(chrome) %}
+  {% endcall %}
+
   <form class="filter-form" method="get" action="/web/projects/">
     {% if !sort.is_empty() %}<input type="hidden" name="sort" value="{{ sort }}">{% endif %}
     <input class="input"

@@ -66,7 +66,7 @@ pub async fn list_issues(
     push_issue_filter_conditions(&mut select_qb, project_id, filter, since);
     select_qb.push(" ORDER BY ");
     select_qb.push(sort.as_sql_ident());
-    select_qb.push(" DESC LIMIT ");
+    select_qb.push(" DESC, fingerprint LIMIT ");
     select_qb.push_bind(page.limit as i64);
     select_qb.push(" OFFSET ");
     select_qb.push_bind(page.offset as i64);
@@ -79,7 +79,7 @@ pub async fn list_issues(
 
 /// Append filter conditions and their binds to an in-progress QueryBuilder.
 /// Caller must have already pushed `WHERE project_id = ` + bind before calling this.
-fn push_issue_filter_conditions(
+pub(super) fn push_issue_filter_conditions(
     qb: &mut sqlx::QueryBuilder<crate::db::Db>,
     project_id: u64,
     filter: &IssueFilter,
@@ -189,7 +189,8 @@ pub async fn get_issue(
     row.map(|r| map_issue_row(&r)).transpose()
 }
 
-/// Fetch the release string from the earliest and latest events for an issue.
+/// Fetch the release string from the earliest and latest events for an issue;
+/// an issue without a `release` tag has none.
 pub async fn get_issue_release_range(
     pool: &crate::db::DbPool,
     project_id: u64,
@@ -200,14 +201,18 @@ pub async fn get_issue_release_range(
             (SELECT release FROM events WHERE project_id = ?1 AND fingerprint = ?2 AND release IS NOT NULL
              ORDER BY timestamp ASC LIMIT 1) AS first_release,
             (SELECT release FROM events WHERE project_id = ?1 AND fingerprint = ?2 AND release IS NOT NULL
-             ORDER BY timestamp DESC LIMIT 1) AS last_release"
+             ORDER BY timestamp DESC LIMIT 1) AS last_release
+         WHERE EXISTS (SELECT 1 FROM issue_tag_values
+                       WHERE project_id = ?1 AND fingerprint = ?2 AND tag_key = 'release')"
     ))
     .bind(project_id as i64)
     .bind(fingerprint)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
 
-    Ok((row.get("first_release"), row.get("last_release")))
+    Ok(row.map_or((None, None), |row| {
+        (row.get("first_release"), row.get("last_release"))
+    }))
 }
 
 /// Per-fingerprint event counts bucketed across `[start_ts, now]` into
@@ -1206,5 +1211,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn paging_tied_issues_returns_each_once() {
+        let pool = open_test_db().await;
+        sqlx::query(sql!(
+            "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < 400)
+             INSERT INTO issues (fingerprint, project_id, title, level, first_seen, last_seen, event_count, status, item_type)
+             SELECT 'fp-' || (x * 7 % 400), 1, 't', 'error', 100, 100, 1, 'unresolved', 'event' FROM seq"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for sort in ["last_seen", "first_seen", "event_count"] {
+            let filter = IssueFilter {
+                sort: Some(sort.to_string()),
+                ..Default::default()
+            };
+            let mut seen = std::collections::HashSet::new();
+            for offset in (0..400).step_by(25) {
+                let page = Page { offset, limit: 25 };
+                let got = list_issues(&pool, 1, &filter, &page, None).await.unwrap();
+                for issue in got.items {
+                    assert!(
+                        seen.insert(issue.fingerprint.clone()),
+                        "{sort}: {} twice",
+                        issue.fingerprint
+                    );
+                }
+            }
+            assert_eq!(seen.len(), 400, "{sort}");
+        }
+    }
+
+    #[tokio::test]
+    async fn release_range_needs_a_release_tag() {
+        let pool = open_test_db().await;
+        for (id, ts, release) in [("r1", 100, "app@1"), ("r2", 200, "app@2")] {
+            insert_test_event(&pool, id, 1, ts, Some("fp"), None, None).await;
+            sqlx::query(sql!("UPDATE events SET release = ?1 WHERE event_id = ?2"))
+                .bind(release)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            get_issue_release_range(&pool, 1, "fp").await.unwrap(),
+            (None, None)
+        );
+
+        derive_env_release_tags(&pool).await;
+        assert_eq!(
+            get_issue_release_range(&pool, 1, "fp").await.unwrap(),
+            (Some("app@1".to_string()), Some("app@2".to_string()))
+        );
     }
 }

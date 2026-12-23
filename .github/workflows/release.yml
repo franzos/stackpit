@@ -76,20 +76,42 @@ jobs:
           name: stackpit-rpm
           path: target/generate-rpm/*.rpm
 
-  release:
+  # Keyless (Sigstore) build provenance for the files people download, not the
+  # .sha256 sidecars. A job of its own, so the third-party release action never
+  # runs with signing rights.
+  attest:
     needs: [build, packages]
     runs-on: ubuntu-latest
     permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            stackpit-*.tar.gz
+            *.deb
+            *.rpm
+
+  release:
+    needs: attest
+    runs-on: ubuntu-latest
+    permissions:
       contents: write
-    outputs:
-      hashes: ${{ steps.hashes.outputs.hashes }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0 # the previous tag, for the compare link
 
       - name: Download artifacts
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
 
@@ -131,9 +153,8 @@ jobs:
             echo
             echo '```bash'
             echo 'sha256sum -c stackpit-x86_64-unknown-linux-gnu.tar.gz.sha256'
-            echo "slsa-verifier verify-artifact stackpit-x86_64-unknown-linux-gnu.tar.gz \\"
-            echo "  --provenance-path multiple.intoto.jsonl \\"
-            echo "  --source-uri github.com/$REPO --source-tag $TAG"
+            echo "gh attestation verify stackpit-x86_64-unknown-linux-gnu.tar.gz \\"
+            echo "  --repo $REPO --source-ref refs/tags/$TAG"
             echo '```'
             echo
             echo "Install steps: [README](https://github.com/$REPO#install)"
@@ -143,25 +164,3 @@ jobs:
             fi
           } >> notes.md
           gh release edit "$TAG" --notes-file notes.md
-
-      # Subjects for the provenance job: the artifacts people actually download,
-      # not the .sha256 sidecars.
-      - name: Hash the release assets
-        id: hashes
-        run: |
-          echo "hashes=$(sha256sum stackpit-*.tar.gz ./*.deb ./*.rpm | base64 -w0)" >> "$GITHUB_OUTPUT"
-
-  # Keyless (Sigstore/OIDC) SLSA build provenance covering every artifact,
-  # attached to the release. Referenced by TAG, not a SHA: the generator verifies
-  # its own ref to establish the trusted-builder identity, so a pinned commit
-  # breaks it.
-  provenance:
-    needs: release
-    permissions:
-      id-token: write # keyless Sigstore signing via OIDC
-      contents: write # attach the .intoto.jsonl to the release
-      actions: read
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
-    with:
-      base64-subjects: ${{ needs.release.outputs.hashes }}
-      upload-assets: true

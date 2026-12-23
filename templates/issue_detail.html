@@ -80,7 +80,7 @@
     {% for st in summary_tags %}
       <a class="pill-stat"
          title="{{ st.label }}: {{ st.value }}"
-         href="/web/projects/{{ issue.project_id }}/?tag={{ st.label }}%3D{{ st.value|urlencode }}">
+         href="/web/projects/{{ issue.project_id }}/?tag={{ st.label|urlencode }}%3D{{ st.value|urlencode }}">
         <span class="text-on-surface-variant"><bdi>{{ st.label }}</bdi></span>
         <span class="text-on-surface"><bdi>{{ st.value }}</bdi></span>
       </a>
@@ -386,7 +386,7 @@
             <td class="text-tabular">{{ att.size|filesizeformat }}</td>
             <td>
               <a class="btn btn-ghost"
-                 href="/web/projects/{{ issue.project_id }}/events/{{ ev.event_id }}/attachments/{{ att.filename }}">{{ chrome.t("issue-detail-download") }}</a>
+                 href="/web/projects/{{ issue.project_id }}/events/{{ ev.event_id }}/attachments/{{ att.filename|urlencode_strict }}">{{ chrome.t("issue-detail-download") }}</a>
             </td>
           </tr>
         {% endfor %}
@@ -566,7 +566,7 @@
                style="--facet-pct: {% if facet.total_count > 0 %}{{ tv.count * 100 / facet.total_count }}{% else %}0{% endif %}%">
             <div class="tag-facet-bar"></div>
             <a class="tag-facet-value"
-               href="/web/projects/{{ issue.project_id }}/?tag={{ facet.key }}%3D{{ tv.value|urlencode }}">{{ tv.value }}</a>
+               href="/web/projects/{{ issue.project_id }}/?tag={{ facet.key|urlencode }}%3D{{ tv.value|urlencode }}">{{ tv.value }}</a>
             <span class="facet-count">{{ tv.count }}</span>
           </div>
         {% endfor %}

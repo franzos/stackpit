@@ -6,7 +6,8 @@ use crate::domain::{
     SummaryTag, Tag, UserInfo,
 };
 use crate::forge;
-use crate::ingest::sourcemap::ResolvedFrame;
+use crate::ingest::lenient::exception_values;
+use crate::ingest::sourcemap::{ResolvedFrame, MAX_EVENT_DEBUG_IDS};
 use crate::queries::types::ProjectRepo;
 
 /// Core Web Vitals rating from the raw (lowercased) measurement key and numeric
@@ -35,6 +36,35 @@ fn vital_rating(key: &str, value: f64) -> Option<&'static str> {
 
 // Extraction functions
 
+const MAX_EXCEPTIONS: usize = 50;
+
+// Relay's frame hard limit.
+const NEWEST_FRAMES: usize = 200;
+const OLDEST_FRAMES: usize = 50;
+
+fn shown_exceptions(payload: &serde_json::Value) -> &[serde_json::Value] {
+    let all = exception_values(payload);
+    &all[all.len().saturating_sub(MAX_EXCEPTIONS)..]
+}
+
+/// Frames to show, top of the stack first. SDKs send them oldest first.
+fn frames_newest_first(exc: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    let frames = exc
+        .get("stacktrace")
+        .and_then(|s| s.get("frames"))
+        .and_then(|f| f.as_array())
+        .map_or(&[][..], Vec::as_slice);
+    let (oldest, newest) = if frames.len() > NEWEST_FRAMES + OLDEST_FRAMES {
+        (
+            &frames[..OLDEST_FRAMES],
+            &frames[frames.len() - NEWEST_FRAMES..],
+        )
+    } else {
+        (&[][..], frames)
+    };
+    newest.iter().rev().chain(oldest.iter().rev())
+}
+
 /// Callback that resolves a minified frame using a sourcemap.
 /// Takes (debug_id, line, col) and returns a resolved frame if possible.
 pub type FrameResolver = dyn Fn(&str, u32, u32) -> Option<ResolvedFrame>;
@@ -45,17 +75,9 @@ pub fn extract_exceptions(
     repos: &[ProjectRepo],
     resolver: Option<&FrameResolver>,
 ) -> Vec<ExceptionData> {
-    let values = match payload
-        .get("exception")
-        .and_then(|e| e.get("values"))
-        .and_then(|v| v.as_array())
-    {
-        Some(arr) => arr,
-        None => return Vec::new(),
-    };
-
+    let resolver = resolver.map(|r| (r, build_debug_id_map(payload)));
     let mut result = Vec::new();
-    for exc in values {
+    for exc in shown_exceptions(payload) {
         let exc_type = exc
             .get("type")
             .and_then(|v| v.as_str())
@@ -74,137 +96,132 @@ pub fn extract_exceptions(
             .map(|s| s.to_string());
 
         let mut frames = Vec::new();
-        if let Some(stacktrace) = exc.get("stacktrace").and_then(|s| s.get("frames")) {
-            if let Some(frame_arr) = stacktrace.as_array() {
-                // Sentry sends frames bottom-to-top; reverse for display.
-                for frame in frame_arr.iter().rev() {
-                    let filename = frame_filename(frame).to_string();
-                    let function = frame
-                        .get("function")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("<unknown>")
-                        .to_string();
-                    let lineno = frame.get("lineno").and_then(|v| v.as_u64());
-                    let colno = frame.get("colno").and_then(|v| v.as_u64());
-                    let context_line = frame
-                        .get("context_line")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    let pre_context = frame
-                        .get("pre_context")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                                .collect()
+        for frame in frames_newest_first(exc) {
+            let filename = frame_filename(frame).to_string();
+            let function = frame
+                .get("function")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unknown>")
+                .to_string();
+            let lineno = frame.get("lineno").and_then(|v| v.as_u64());
+            let colno = frame.get("colno").and_then(|v| v.as_u64());
+            let context_line = frame
+                .get("context_line")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let pre_context = frame
+                .get("pre_context")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let post_context = frame
+                .get("post_context")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let in_app = frame
+                .get("in_app")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let vars = frame
+                .get("vars")
+                .and_then(|v| v.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .map(|(k, v)| {
+                            let val = match v {
+                                serde_json::Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            (k.clone(), val)
                         })
-                        .unwrap_or_default();
-                    let post_context = frame
-                        .get("post_context")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let in_app = frame
-                        .get("in_app")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let vars = frame
-                        .get("vars")
-                        .and_then(|v| v.as_object())
-                        .map(|obj| {
-                            obj.iter()
-                                .map(|(k, v)| {
-                                    let val = match v {
-                                        serde_json::Value::String(s) => s.clone(),
-                                        other => other.to_string(),
-                                    };
-                                    (k.clone(), val)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                        .collect()
+                })
+                .unwrap_or_default();
 
-                    let (
-                        mut filename,
-                        mut function,
-                        mut lineno,
-                        mut colno,
-                        mut context_line,
-                        mut pre_context,
-                        mut post_context,
-                    ) = (
-                        filename,
-                        function,
-                        lineno,
-                        colno,
-                        context_line,
-                        pre_context,
-                        post_context,
-                    );
+            let (
+                mut filename,
+                mut function,
+                mut lineno,
+                mut colno,
+                mut context_line,
+                mut pre_context,
+                mut post_context,
+            ) = (
+                filename,
+                function,
+                lineno,
+                colno,
+                context_line,
+                pre_context,
+                post_context,
+            );
 
-                    if context_line.is_none() {
-                        if let Some(resolver) = resolver {
-                            if let Some(resolved) = try_resolve_with_debug_meta(
-                                payload, &filename, lineno, colno, resolver,
-                            ) {
-                                filename = resolved.filename;
-                                if let Some(f) = resolved.function {
-                                    function = f;
-                                }
-                                lineno = Some(resolved.lineno as u64);
-                                colno = Some(resolved.colno as u64);
-                                context_line = resolved.context_line;
-                                pre_context = resolved.pre_context;
-                                post_context = resolved.post_context;
-                            }
+            if context_line.is_none() {
+                if let Some((resolver, debug_map)) = &resolver {
+                    if let Some(resolved) =
+                        try_resolve_with_debug_meta(debug_map, &filename, lineno, colno, *resolver)
+                    {
+                        filename = resolved.filename;
+                        if let Some(f) = resolved.function {
+                            function = f;
                         }
+                        lineno = Some(resolved.lineno as u64);
+                        colno = Some(resolved.colno as u64);
+                        context_line = resolved.context_line;
+                        pre_context = resolved.pre_context;
+                        post_context = resolved.post_context;
                     }
-
-                    let source_links = match (commit_sha, lineno) {
-                        (Some(sha), Some(ln)) => select_repos_for_frame(repos, &filename)
-                            .into_iter()
-                            .filter_map(|repo| {
-                                let ft = forge::ForgeType::from_tag(repo.effective_forge_type());
-                                let (_, hostname) = forge::detect_forge(&repo.repo_url);
-                                let url = forge::source_url(
-                                    &ft,
-                                    &repo.repo_url,
-                                    repo.url_template.as_deref(),
-                                    sha,
-                                    &filename,
-                                    ln,
-                                )?;
-                                // Only allow http/https.
-                                if !url.starts_with("http://") && !url.starts_with("https://") {
-                                    return None;
-                                }
-                                Some(SourceLink {
-                                    label: forge::label_from_hostname(&hostname),
-                                    url,
-                                })
-                            })
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-
-                    frames.push(StackFrame {
-                        filename,
-                        function,
-                        lineno,
-                        colno,
-                        context_line,
-                        pre_context,
-                        post_context,
-                        in_app,
-                        vars,
-                        source_links,
-                    });
                 }
             }
+
+            let source_links = match (commit_sha, lineno) {
+                (Some(sha), Some(ln)) => select_repos_for_frame(repos, &filename)
+                    .into_iter()
+                    .filter_map(|repo| {
+                        let ft = forge::ForgeType::from_tag(repo.effective_forge_type());
+                        let (_, hostname) = forge::detect_forge(&repo.repo_url);
+                        let url = forge::source_url(
+                            &ft,
+                            &repo.repo_url,
+                            repo.url_template.as_deref(),
+                            sha,
+                            &filename,
+                            ln,
+                        )?;
+                        // Only allow http/https.
+                        if !url.starts_with("http://") && !url.starts_with("https://") {
+                            return None;
+                        }
+                        Some(SourceLink {
+                            label: forge::label_from_hostname(&hostname),
+                            url,
+                        })
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+
+            frames.push(StackFrame {
+                filename,
+                function,
+                lineno,
+                colno,
+                context_line,
+                pre_context,
+                post_context,
+                in_app,
+                vars,
+                source_links,
+            });
         }
 
         result.push(ExceptionData {
@@ -312,7 +329,7 @@ pub fn extract_breadcrumbs(payload: &serde_json::Value) -> Vec<Breadcrumb> {
             let level = crumb
                 .get("level")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
+                .unwrap_or("info")
                 .to_string();
             let category = crumb
                 .get("category")
@@ -637,31 +654,21 @@ fn image_matches(code_file: &str, filename: &str) -> bool {
 }
 
 /// Debug ids the resolver can ask for while rendering `payload`'s exceptions,
-/// in the order it asks (top of each stack first), deduped and capped at
-/// [`MAX_EVENT_DEBUG_IDS`](crate::ingest::sourcemap::MAX_EVENT_DEBUG_IDS).
+/// in the order it asks (top of each stack first), deduped.
 pub(crate) fn needed_debug_ids(payload: &serde_json::Value) -> Vec<String> {
-    use crate::ingest::sourcemap::{is_plausible_debug_id, MAX_EVENT_DEBUG_IDS};
+    use crate::ingest::sourcemap::is_plausible_debug_id;
 
     let images = build_debug_id_map(payload);
-    let Some(values) = payload
-        .get("exception")
-        .and_then(|e| e.get("values"))
-        .and_then(|v| v.as_array())
-    else {
-        return Vec::new();
-    };
     if images.is_empty() {
         return Vec::new();
     }
 
     let mut seen = std::collections::HashSet::new();
     let mut ids = Vec::new();
-    let frames = values
+    for frame in shown_exceptions(payload)
         .iter()
-        .filter_map(|exc| exc.get("stacktrace")?.get("frames")?.as_array())
-        .flat_map(|frames| frames.iter().rev());
-
-    for frame in frames {
+        .flat_map(frames_newest_first)
+    {
         let resolvable = !frame.get("context_line").is_some_and(|v| v.is_string())
             && frame.get("lineno").and_then(|v| v.as_u64()).is_some();
         if !resolvable {
@@ -677,19 +684,13 @@ pub(crate) fn needed_debug_ids(payload: &serde_json::Value) -> Vec<String> {
                 continue;
             }
             ids.push(debug_id.clone());
-            if ids.len() == MAX_EVENT_DEBUG_IDS {
-                tracing::debug!(
-                    "event needs more than {MAX_EVENT_DEBUG_IDS} sourcemaps, truncating"
-                );
-                return ids;
-            }
         }
     }
     ids
 }
 
 /// Build a debug_id lookup from the event's `debug_meta.images` array.
-/// Maps code_file (abs URL) → debug_id.
+/// Maps code_file (abs URL) → debug_id, at most [`MAX_EVENT_DEBUG_IDS`] entries.
 fn build_debug_id_map(payload: &serde_json::Value) -> Vec<(String, String)> {
     let images = match payload
         .get("debug_meta")
@@ -711,12 +712,13 @@ fn build_debug_id_map(payload: &serde_json::Value) -> Vec<(String, String)> {
             let debug_id = img.get("debug_id").and_then(|v| v.as_str())?;
             Some((code_file.to_string(), debug_id.to_lowercase()))
         })
+        .take(MAX_EVENT_DEBUG_IDS)
         .collect()
 }
 
 /// Try to resolve a frame by matching its filename against debug_meta images.
 fn try_resolve_with_debug_meta(
-    payload: &serde_json::Value,
+    debug_map: &[(String, String)],
     filename: &str,
     lineno: Option<u64>,
     colno: Option<u64>,
@@ -728,12 +730,7 @@ fn try_resolve_with_debug_meta(
         _ => return None,
     };
 
-    let debug_map = build_debug_id_map(payload);
-    if debug_map.is_empty() {
-        return None;
-    }
-
-    for (code_file, debug_id) in &debug_map {
+    for (code_file, debug_id) in debug_map {
         if image_matches(code_file, filename) {
             if let Some(resolved) = resolver(debug_id, line, col) {
                 return Some(resolved);
@@ -742,8 +739,7 @@ fn try_resolve_with_debug_meta(
     }
 
     // Single sourcemap: use it (common for single-bundle apps).
-    if debug_map.len() == 1 {
-        let (_, debug_id) = &debug_map[0];
+    if let [(_, debug_id)] = debug_map {
         return resolver(debug_id, line, col);
     }
 
@@ -1007,6 +1003,20 @@ mod tests {
     }
 
     #[test]
+    fn missing_breadcrumb_level_is_info() {
+        let payload = json!({"breadcrumbs": [
+            {"message": "absent"},
+            {"message": "null", "level": null},
+            {"message": "set", "level": "error"},
+        ]});
+        let levels: Vec<_> = extract_breadcrumbs(&payload)
+            .into_iter()
+            .map(|c| c.level)
+            .collect();
+        assert_eq!(levels, ["info", "info", "error"]);
+    }
+
+    #[test]
     fn breadcrumb_timestamp_epoch_iso_and_missing() {
         let payload = json!({"breadcrumbs": [
             {"timestamp": 1_784_405_627.0, "category": "epoch"},
@@ -1189,6 +1199,28 @@ mod tests {
     }
 
     #[test]
+    fn bare_array_exception_renders_frames() {
+        let payload = json!({
+            "exception": [
+                {"type": "*errors.errorString", "value": "inner"},
+                {"type": "*fmt.wrapError", "value": "outer",
+                 "stacktrace": {"frames": [frame("main.go"), frame("handler.go")]}},
+            ],
+            "debug_meta": {"images": [img("handler.go", A)]},
+        });
+        let exceptions = extract_exceptions(&payload, None, &[], None);
+        assert_eq!(exceptions.len(), 2);
+        assert_eq!(exceptions[1].exc_type, "*fmt.wrapError");
+        let files: Vec<_> = exceptions[1]
+            .frames
+            .iter()
+            .map(|f| f.filename.as_str())
+            .collect();
+        assert_eq!(files, ["handler.go", "main.go"]);
+        assert_eq!(needed_debug_ids(&payload), vec![A.to_string()]);
+    }
+
+    #[test]
     fn empty_filename_matches_no_image() {
         let both = [A, B];
 
@@ -1303,9 +1335,86 @@ mod tests {
         let payload = event_with(json!([frame(".js")]), json!(images));
         assert_eq!(
             needed_debug_ids(&payload).len(),
-            crate::ingest::sourcemap::MAX_EVENT_DEBUG_IDS,
+            MAX_EVENT_DEBUG_IDS,
             "fan-out must stop at the cap"
         );
+    }
+
+    #[test]
+    fn debug_images_are_capped() {
+        let images: Vec<_> = (0..600)
+            .map(|i| img(&format!("https://x/{i}.js"), &format!("{i:032x}")))
+            .collect();
+        let payload = event_with(
+            json!([frame("https://x/511.js"), frame("https://x/512.js")]),
+            json!(images),
+        );
+        let last_kept = vec![format!("{:032x}", 511)];
+        assert_eq!(resolver_calls(&payload, &[]).0, last_kept);
+        assert_eq!(needed_debug_ids(&payload), last_kept);
+    }
+
+    #[test]
+    fn long_stack_keeps_200_newest_and_50_oldest() {
+        let files = |count: usize| -> Vec<String> {
+            let frames: Vec<_> = (0..count).map(|i| frame(&format!("{i}.js"))).collect();
+            let payload = event_with(json!(frames), json!([]));
+            extract_exceptions(&payload, None, &[], None)
+                .remove(0)
+                .frames
+                .into_iter()
+                .map(|f| f.filename)
+                .collect()
+        };
+        let names = |range: std::ops::Range<usize>| range.rev().map(|i| format!("{i}.js"));
+
+        assert_eq!(files(250), names(0..250).collect::<Vec<_>>());
+        assert_eq!(
+            files(251),
+            names(51..251).chain(names(0..50)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            files(300),
+            names(100..300).chain(names(0..50)).collect::<Vec<_>>()
+        );
+
+        let images: Vec<_> = (0..300)
+            .map(|i| img(&format!("https://x/{i}.js"), &format!("{i:032x}")))
+            .collect();
+        let frames: Vec<_> = (0..300)
+            .map(|i| frame(&format!("https://x/{i}.js")))
+            .collect();
+        let needed = needed_debug_ids(&event_with(json!(frames), json!(images)));
+        assert_eq!(needed.len(), 250);
+        assert_eq!(needed[199], format!("{:032x}", 100));
+        assert_eq!(needed[200], format!("{:032x}", 49));
+    }
+
+    #[test]
+    fn only_the_last_50_exceptions_render() {
+        let values: Vec<_> = (0..60)
+            .map(|i| {
+                json!({
+                    "type": format!("E{i}"),
+                    "stacktrace": {"frames": [frame(&format!("https://x/{i}.js"))]},
+                })
+            })
+            .collect();
+        let images: Vec<_> = (0..60)
+            .map(|i| img(&format!("https://x/{i}.js"), &format!("{i:032x}")))
+            .collect();
+        let payload = json!({
+            "exception": {"values": values},
+            "debug_meta": {"images": images},
+        });
+
+        let shown = extract_exceptions(&payload, None, &[], None);
+        assert_eq!(shown.len(), 50);
+        assert_eq!(shown[0].exc_type, "E10");
+        assert_eq!(shown[49].exc_type, "E59");
+        let needed = needed_debug_ids(&payload);
+        assert_eq!(needed.len(), 50);
+        assert_eq!(needed[0], format!("{:032x}", 10));
     }
 
     #[test]

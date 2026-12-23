@@ -249,12 +249,71 @@ async fn not_found_fallback(uri: axum::http::Uri) -> axum::response::Response {
     }
 }
 
-/// Ceiling on producing an ingest response; SDK uploads are bounded by size, not time.
+/// Ceiling on producing an ingest response.
 const INGEST_REQUEST_TIMEOUT_SECS: u64 = 30;
 
-/// Ceiling on producing an admin response. Generous because bulk deletes run
-/// inline in 5,000-row chunks with a pause between them.
+/// Ceiling on a chunk upload or an artifact-bundle assemble, which may wait for the one before it.
+const UPLOAD_REQUEST_TIMEOUT_SECS: u64 = 300;
+
+/// Ceiling on producing an admin response. Generous because deletes are awaited; one that takes longer still finishes.
 const ADMIN_REQUEST_TIMEOUT_SECS: u64 = 300;
+
+fn request_timeout(secs: u64) -> TimeoutLayer {
+    TimeoutLayer::with_status_code(
+        axum::http::StatusCode::REQUEST_TIMEOUT,
+        std::time::Duration::from_secs(secs),
+    )
+}
+
+/// The public listener's routes. Each group carries its own timeout; one on the merged router would cap uploads too.
+fn ingest_router(state: AppState) -> Router {
+    let server = &state.config.server;
+
+    // Rate limiting: handled by filter engine at handler level.
+    // CORS: permissive for SDKs. Body limit: 64MB for artifact bundles.
+    let sentry_api = api::sentry_api_routes()
+        .layer(request_timeout(INGEST_REQUEST_TIMEOUT_SECS))
+        .merge(api::sentry_upload_routes().layer(request_timeout(UPLOAD_REQUEST_TIMEOUT_SECS)))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            ARTIFACT_BUNDLE_BODY_LIMIT,
+        ))
+        .layer(RequestBodyLimitLayer::new(ARTIFACT_BUNDLE_BODY_LIMIT))
+        .with_state(state.clone());
+
+    // Tight limits for ingestion: compressed → decompress → decompressed.
+    let ingest_routes = endpoints::routes(server.max_body_size, server.compressed_body_limit())
+        .layer(request_timeout(INGEST_REQUEST_TIMEOUT_SECS))
+        .with_state(state.clone());
+
+    // Origin stays wildcard -- ingest is genuinely cross-origin from arbitrary
+    // customer apps -- but methods and headers are narrowed to the SDK surface.
+    use axum::http::header::{
+        HeaderName, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, USER_AGENT,
+    };
+    use axum::http::Method;
+    let ingest_cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
+        .allow_headers([
+            HeaderName::from_static("x-sentry-auth"),
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            CONTENT_ENCODING,
+            USER_AGENT,
+        ]);
+    let cors_scoped = sentry_api.merge(ingest_routes).layer(ingest_cors);
+
+    Router::new()
+        .route("/", get(ingest_landing))
+        .route("/favicon.ico", get(html::favicon))
+        .route("/health", get(ingest_health_handler))
+        .layer(request_timeout(INGEST_REQUEST_TIMEOUT_SECS))
+        .with_state(state)
+        .merge(cors_scoped)
+        .layer(axum::middleware::from_fn(
+            crate::metrics::track_http_metrics,
+        ))
+}
 
 pub async fn run(config: Config, ingest_only: bool) -> Result<()> {
     let db_url = config.storage.database_url();
@@ -537,53 +596,7 @@ pub async fn run(config: Config, ingest_only: bool) -> Result<()> {
         noauth_csrf_token: crate::util::crypto::random_hex::<32>().into(),
     };
 
-    // Rate limiting: handled by filter engine at handler level.
-    // CORS: permissive for SDKs. Body limit: 64MB for artifact bundles.
-    let sentry_api = api::sentry_api_routes()
-        .layer(axum::extract::DefaultBodyLimit::max(
-            ARTIFACT_BUNDLE_BODY_LIMIT,
-        ))
-        .layer(RequestBodyLimitLayer::new(ARTIFACT_BUNDLE_BODY_LIMIT))
-        .with_state(state.clone());
-
-    // Tight limits for ingestion: compressed → decompress → decompressed.
-    let ingest_routes = endpoints::routes(
-        config.server.max_body_size,
-        config.server.compressed_body_limit(),
-    )
-    .with_state(state.clone());
-
-    // Origin stays wildcard -- ingest is genuinely cross-origin from arbitrary
-    // customer apps -- but methods and headers are narrowed to the SDK surface.
-    use axum::http::header::{
-        HeaderName, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, USER_AGENT,
-    };
-    use axum::http::Method;
-    let ingest_cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
-        .allow_headers([
-            HeaderName::from_static("x-sentry-auth"),
-            AUTHORIZATION,
-            CONTENT_TYPE,
-            CONTENT_ENCODING,
-            USER_AGENT,
-        ]);
-    let cors_scoped = sentry_api.merge(ingest_routes).layer(ingest_cors);
-
-    let ingest_router = Router::new()
-        .route("/", get(ingest_landing))
-        .route("/favicon.ico", get(html::favicon))
-        .route("/health", get(ingest_health_handler))
-        .with_state(state.clone())
-        .merge(cors_scoped)
-        .layer(TimeoutLayer::with_status_code(
-            axum::http::StatusCode::REQUEST_TIMEOUT,
-            std::time::Duration::from_secs(INGEST_REQUEST_TIMEOUT_SECS),
-        ))
-        .layer(axum::middleware::from_fn(
-            crate::metrics::track_http_metrics,
-        ));
+    let ingest_router = ingest_router(state.clone());
 
     // Outermost: rewrites the path before routing so Sentry's trailing-slash
     // requests match the canonical (slash-less) routes. Must wrap the whole
@@ -618,10 +631,7 @@ pub async fn run(config: Config, ingest_only: bool) -> Result<()> {
         let web_and_api = Router::new()
             .merge(api::routes())
             .merge(html::routes())
-            .layer(TimeoutLayer::with_status_code(
-                axum::http::StatusCode::REQUEST_TIMEOUT,
-                std::time::Duration::from_secs(ADMIN_REQUEST_TIMEOUT_SECS),
-            ));
+            .layer(request_timeout(ADMIN_REQUEST_TIMEOUT_SECS));
 
         let admin_app = Router::new()
             .route("/health", get(health_handler))
@@ -893,6 +903,73 @@ mod tests {
         app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    #[cfg(all(feature = "sqlite", not(feature = "postgres")))]
+    #[tokio::test]
+    async fn only_source_map_uploads_get_the_long_timeout() {
+        use tower_http::normalize_path::NormalizePath;
+
+        // Every handler blocks on its first query while the only connection is held.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(3600))
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let _conn = pool.acquire().await.unwrap();
+        let (state, _channels) = super::AppState::for_test(pool);
+        let app = NormalizePath::trim_trailing_slash(super::ingest_router(state));
+        tokio::time::pause();
+
+        let sentry = "/api/0/organizations/o";
+        let project = "/api/0/projects/o/1";
+        let release = r#"{"version":"v1","projects":[1]}"#;
+        let key = "sentry_key=0123456789abcdef0123456789abcdef";
+        let cases = [
+            ("GET", format!("{sentry}/chunk-upload"), "", 300),
+            ("POST", format!("{sentry}/chunk-upload"), "", 300),
+            (
+                "POST",
+                format!("{sentry}/artifactbundle/assemble"),
+                r#"{"chunks":[]}"#,
+                300,
+            ),
+            ("GET", project.to_string(), "", 30),
+            ("POST", format!("{sentry}/releases"), release, 30),
+            ("POST", format!("{project}/releases"), release, 30),
+            ("PUT", format!("{sentry}/releases/v1"), "{}", 30),
+            ("PUT", format!("{project}/releases/v1"), "{}", 30),
+            ("POST", "/api/1/envelope".into(), "", 30),
+            ("POST", "/api/1/store".into(), "", 30),
+            ("POST", "/api/1/security".into(), "", 30),
+            ("POST", "/api/1/minidump".into(), "", 30),
+        ];
+        for (method, path, body, secs) in cases {
+            let content_type = match body {
+                "" => "multipart/form-data; boundary=x",
+                _ => "application/json",
+            };
+            for slash in ["", "/"] {
+                let uri = format!("{path}{slash}?{key}");
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header(header::AUTHORIZATION, "Bearer spk_test")
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(Body::from(body))
+                    .unwrap();
+                let addr: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+                request
+                    .extensions_mut()
+                    .insert(axum::extract::ConnectInfo(addr));
+
+                let started = tokio::time::Instant::now();
+                let status = app.clone().oneshot(request).await.unwrap().status();
+                assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{method} {uri}");
+                assert_eq!(started.elapsed().as_secs(), secs, "{method} {uri}");
+            }
+        }
     }
 
     #[tokio::test]

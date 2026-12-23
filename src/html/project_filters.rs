@@ -77,8 +77,16 @@ async fn delete_then_render(
     }
 }
 
-/// Trims `value`, returning it when non-empty, otherwise an error response
-/// rendering `msg` as a 422 on the filters page.
+/// Every reload and start loads the filter text of all projects.
+const MAX_FILTER_CHARS: usize = 1000;
+const FILTER_TOO_LONG: &str = "Filter text is limited to 1,000 characters.";
+
+fn too_long(value: &str) -> bool {
+    value.chars().count() > MAX_FILTER_CHARS
+}
+
+/// Trims `value`, returning it when non-empty and short enough, otherwise an
+/// error response as a 422 on the filters page (`msg` when empty).
 #[allow(clippy::result_large_err)]
 async fn require_nonempty(
     value: &str,
@@ -90,6 +98,8 @@ async fn require_nonempty(
     let trimmed = value.trim();
     if trimmed.is_empty() {
         Err(validation_error(state, project_id, msg, chrome).await)
+    } else if too_long(trimmed) {
+        Err(validation_error(state, project_id, FILTER_TOO_LONG, chrome).await)
     } else {
         Ok(trimmed.to_string())
     }
@@ -536,6 +546,9 @@ pub async fn add_filter_rule(
     }
     use crate::filter::rules::{FilterAction, FilterField, FilterOperator};
 
+    if too_long(&form.field) || too_long(&form.value) {
+        return validation_error(&state, project_id, FILTER_TOO_LONG, &chrome).await;
+    }
     if !FilterField::is_valid(&form.field) {
         return validation_error(
             &state,
@@ -662,4 +675,120 @@ pub async fn delete_ip_block(
         &chrome.t("flash-ip-block-removed"),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::sql;
+
+    const PROJECT: u64 = 7;
+
+    async fn state() -> AppState {
+        let pool = crate::db::open_test_pool().await;
+        sqlx::query(sql!(
+            "INSERT INTO projects (project_id, name, org_id) VALUES (?1, 'demo', 1)"
+        ))
+        .bind(PROJECT as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        AppState::for_test(pool).0
+    }
+
+    fn superuser() -> ActiveOrg {
+        ActiveOrg::with_memberships(1, None, Vec::new())
+    }
+
+    fn chrome() -> Chrome {
+        Chrome(PageChrome::new(
+            "csrf".into(),
+            unic_langid::langid!("en"),
+            "/web/projects/".into(),
+        ))
+    }
+
+    async fn status_and_body(resp: axum::response::Response) -> (StatusCode, String) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn rate_limit_above_i32_is_rejected() {
+        let state = state().await;
+        let submit = |max_events_per_minute| {
+            set_rate_limit(
+                State(state.clone()),
+                superuser(),
+                chrome(),
+                ProjectPath(PROJECT),
+                Form(RateLimitForm {
+                    max_events_per_minute,
+                }),
+            )
+        };
+        let max = i32::MAX as u32;
+
+        let (_, html) = status_and_body(submit(max + 1).await).await;
+        assert!(html.contains("rate limit must be at most 2147483647"));
+        let stored = queries::filters::get_rate_limit(&state.pool, PROJECT);
+        assert_eq!(stored.await.unwrap(), 0);
+
+        submit(max).await;
+        let stored = queries::filters::get_rate_limit(&state.pool, PROJECT);
+        assert_eq!(stored.await.unwrap(), max);
+    }
+
+    #[tokio::test]
+    async fn filter_text_over_1000_chars_is_refused() {
+        let state = state().await;
+        let add_message = |pattern: String| {
+            add_message_filter(
+                State(state.clone()),
+                superuser(),
+                chrome(),
+                ProjectPath(PROJECT),
+                Form(PatternForm { pattern }),
+            )
+        };
+        let add_rule = |field: String, value: String| {
+            add_filter_rule(
+                State(state.clone()),
+                superuser(),
+                chrome(),
+                ProjectPath(PROJECT),
+                Form(RuleForm {
+                    field,
+                    operator: "equals".into(),
+                    value,
+                    action: "drop".into(),
+                    sample_rate: None,
+                    priority: 0,
+                }),
+            )
+        };
+        // Two bytes per character: the limit counts characters.
+        let text = |chars: usize| "\u{e9}".repeat(chars);
+        let tag = |chars: usize| format!("tags.{}", text(chars - 5));
+
+        for resp in [
+            add_message(text(1001)).await,
+            add_rule("title".into(), text(1001)).await,
+            add_rule(tag(1001), "x".into()).await,
+        ] {
+            let (status, html) = status_and_body(resp).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(html.contains("limited to 1,000 characters"));
+        }
+
+        add_message(text(1000)).await;
+        add_rule(tag(1000), text(1000)).await;
+        let messages = queries::filters::list_message_filters(&state.pool, PROJECT);
+        assert_eq!(messages.await.unwrap().len(), 1);
+        let rules = queries::filters::list_filter_rules(&state.pool, PROJECT);
+        assert_eq!(rules.await.unwrap().len(), 1);
+    }
 }

@@ -119,6 +119,7 @@ pub(super) async fn flush_aggregation_inner(
                     digest: None,
                 });
             }
+            Some(status) if status == "ignored" => {}
             _ => {
                 // existing, not resolved: candidate for threshold alerts (post-TX)
                 threshold_candidates.push(ThresholdCandidate {
@@ -985,5 +986,51 @@ mod tests {
         .unwrap();
         assert_eq!(row.get::<i64, _>("event_count"), 4);
         assert_eq!(count(row.get("user_hll")), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ignored_issue_fires_no_threshold_alert() {
+        use crate::queries::test_helpers::insert_test_issue;
+
+        let pool = crate::db::open_test_pool().await;
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query("INSERT INTO projects (project_id, org_id) VALUES (1, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::queries::alerts::create_alert_rule(
+            &pool,
+            1,
+            None,
+            None,
+            "threshold",
+            Some(1),
+            Some(3600),
+            0,
+        )
+        .await
+        .unwrap();
+
+        let mut acc = Accumulators::new();
+        for (event_id, fp, status) in [
+            ("i1", "fp-ignored", "ignored"),
+            ("u1", "fp-open", "unresolved"),
+        ] {
+            insert_test_issue(&pool, fp, 1, None, None, now, now, 1, status).await;
+            let mut e = StorableEvent::test_default(event_id);
+            e.fingerprint = Some(fp.to_string());
+            e.timestamp = now;
+            insert_event(&pool, &e).await.unwrap();
+            acc.accumulate(&e);
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        flush_aggregation(&pool, &mut acc, Some(&tx)).await.unwrap();
+        drop(tx);
+        let mut fired = Vec::new();
+        while let Some(event) = rx.recv().await {
+            fired.push(event.fingerprint);
+        }
+        assert_eq!(fired, ["fp-open"]);
     }
 }

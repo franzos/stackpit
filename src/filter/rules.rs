@@ -119,7 +119,9 @@ impl FilterOperator {
         match self {
             Self::Equals => field_value.eq_ignore_ascii_case(rule_value),
             Self::NotEquals => !field_value.eq_ignore_ascii_case(rule_value),
-            Self::Contains => contains_ignore_ascii_case(field_value, rule_value),
+            Self::Contains => {
+                !rule_value.is_empty() && contains_ignore_ascii_case(field_value, rule_value)
+            }
             Self::NotContains => !contains_ignore_ascii_case(field_value, rule_value),
             Self::StartsWith => starts_with_ignore_ascii_case(field_value, rule_value),
             Self::In => rule_value
@@ -190,6 +192,14 @@ mod tests {
     fn operator_not_contains() {
         assert!(FilterOperator::NotContains.matches("TypeError", "null"));
         assert!(!FilterOperator::NotContains.matches("NullPointerException", "null"));
+    }
+
+    #[test]
+    fn empty_contains_and_not_contains_match_nothing() {
+        for field_value in ["TypeError", ""] {
+            assert!(!FilterOperator::Contains.matches(field_value, ""));
+            assert!(!FilterOperator::NotContains.matches(field_value, ""));
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# Accepted advisories with no fixed release; mirrors the ignore list in deny.toml.
+# Accepted advisories; mirrors the ignore list in deny.toml.
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2023-0071"

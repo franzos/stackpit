@@ -74,7 +74,7 @@ pub async fn upsert_backfill_issue(
         fingerprint,
         project_id,
         title,
-        level,
+        level.or(Some("error")),
         timestamp,
         timestamp,
         1,

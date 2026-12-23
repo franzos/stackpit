@@ -165,12 +165,7 @@ fn compute_fingerprint_inner(project_id: u64, json: &Value) -> Option<String> {
     }
 
     // Null bytes between project/type/value prevent cross-field collisions.
-    if let Some(exc) = json
-        .get("exception")
-        .and_then(|e| e.get("values"))
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.last())
-    {
+    if let Some(exc) = crate::ingest::lenient::exception_values(json).last() {
         let exc_type = exc.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let exc_value = crate::ingest::lenient::lenient_field(exc, "value").unwrap_or_default();
 

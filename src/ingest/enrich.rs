@@ -1,7 +1,7 @@
 //! Post-parse enrichment: fingerprinting and title extraction (business logic separate from parser).
 
 use crate::ingest::fingerprint;
-use crate::ingest::lenient::{lenient_field, message_text};
+use crate::ingest::lenient::{exception_values, lenient_field, message_text};
 use crate::ingest::models::{ItemType, StorableEvent};
 use crate::ingest::text::clean_text;
 use serde_json::Value;
@@ -86,12 +86,7 @@ fn extract_title_inner(
         });
     }
 
-    if let Some(exc) = json
-        .get("exception")
-        .and_then(|e| e.get("values"))
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.last())
-    {
+    if let Some(exc) = exception_values(json).last() {
         let exc_type = exc.get("type").and_then(|v| v.as_str()).unwrap_or("Error");
         let exc_value = lenient_field(exc, "value").unwrap_or_default();
         if exc_value.is_empty() {

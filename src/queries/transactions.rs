@@ -2,6 +2,7 @@
 //! and the per-instance `events` rows.
 
 use anyhow::Result;
+use futures_util::TryStreamExt;
 use simple_hll::HyperLogLog;
 use sqlx::Row;
 
@@ -78,6 +79,7 @@ struct TxnAgg {
     buckets: [u64; NUM_BUCKETS],
     users_hll: HyperLogLog<12>,
     has_user_data: bool,
+    first_hour: i64,
 }
 
 impl TxnAgg {
@@ -89,13 +91,15 @@ impl TxnAgg {
             buckets: [0; NUM_BUCKETS],
             users_hll: HyperLogLog::new(),
             has_user_data: false,
+            first_hour: i64::MAX,
         }
     }
 }
 
-/// Fold one `transaction_metrics` row (count/sum/failed/buckets/users_hll) into
+/// Fold one `transaction_metrics` row (hour/count/sum/failed/buckets/users_hll) into
 /// an accumulator. Callers read `transaction_name` separately when grouping.
 fn accumulate_row(agg: &mut TxnAgg, row: &crate::db::DbRow) {
+    agg.first_hour = agg.first_hour.min(row.get("hour_bucket"));
     agg.count += row.get::<i64, _>("count") as u64;
     agg.sum_duration_ms += row.get::<i64, _>("sum_duration_ms").max(0) as u64;
     agg.failed_count += row.get::<i64, _>("failed_count") as u64;
@@ -109,14 +113,24 @@ fn accumulate_row(agg: &mut TxnAgg, row: &crate::db::DbRow) {
     merge_hll(&mut agg.users_hll, &blob);
 }
 
+/// Minutes the counted rows span: from the floored start of the period, or from
+/// the first recorded hour when the period is all time. At least one.
+fn window_minutes(agg: &TxnAgg, since_ts: i64, now: i64) -> f64 {
+    let start = if since_ts <= 0 {
+        agg.first_hour
+    } else {
+        (since_ts / 3600) * 3600
+    };
+    (now - start).max(60) as f64 / 60.0
+}
+
 /// Build a [`TransactionSummary`] (percentiles, throughput, failure rate, users)
-/// from a rolled-up accumulator. `window_minutes` is the period length used for
-/// the throughput rate.
-fn summary_from_agg(name: String, agg: &TxnAgg, window_minutes: f64) -> TransactionSummary {
+/// from a rolled-up accumulator.
+fn summary_from_agg(name: String, agg: &TxnAgg, since_ts: i64, now: i64) -> TransactionSummary {
     let count = agg.count;
     // Raw rate kept unrounded so sorting and the adaptive-unit label stay
     // accurate at low volumes.
-    let tpm = count as f64 / window_minutes;
+    let tpm = count as f64 / window_minutes(agg, since_ts, now);
     let failure_rate = if count > 0 {
         (agg.failed_count as f64 / count as f64 * 1000.0).round() / 10.0
     } else {
@@ -189,7 +203,7 @@ pub async fn list_transactions(
         .join(", ");
 
     let mut raw = format!(
-        "SELECT transaction_name, count, sum_duration_ms, failed_count, {bucket_cols}, users_hll \
+        "SELECT transaction_name, hour_bucket, count, sum_duration_ms, failed_count, {bucket_cols}, users_hll \
          FROM transaction_metrics \
          WHERE project_id = ?1 AND hour_bucket >= ?2"
     );
@@ -204,23 +218,20 @@ pub async fn list_transactions(
     if let Some(query) = query {
         stmt = stmt.bind(super::like_contains(query));
     }
-    let rows = stmt.fetch_all(pool).await?;
 
     let mut by_name: std::collections::HashMap<String, TxnAgg> = std::collections::HashMap::new();
 
-    for row in &rows {
+    let mut rows = stmt.fetch(pool);
+    while let Some(row) = rows.try_next().await? {
         let name: String = row.get("transaction_name");
         let agg = by_name.entry(name).or_insert_with(TxnAgg::new);
-        accumulate_row(agg, row);
+        accumulate_row(agg, &row);
     }
 
-    // Throughput window: from since_ts to now, floored to at least one minute.
     let now = chrono::Utc::now().timestamp();
-    let window_minutes = (((now - since_ts).max(60)) as f64) / 60.0;
-
     let mut items: Vec<TransactionSummary> = by_name
         .into_iter()
-        .map(|(name, agg)| summary_from_agg(name, &agg, window_minutes))
+        .map(|(name, agg)| summary_from_agg(name, &agg, since_ts, now))
         .collect();
 
     match sort {
@@ -250,7 +261,7 @@ pub async fn transaction_distribution(
         .join(", ");
 
     let raw = format!(
-        "SELECT count, sum_duration_ms, failed_count, {bucket_cols}, users_hll \
+        "SELECT hour_bucket, count, sum_duration_ms, failed_count, {bucket_cols}, users_hll \
          FROM transaction_metrics \
          WHERE project_id = ?1 AND hour_bucket >= ?2 AND transaction_name = ?3"
     );
@@ -271,10 +282,9 @@ pub async fn transaction_distribution(
     }
 
     let now = chrono::Utc::now().timestamp();
-    let window_minutes = (((now - since_ts).max(60)) as f64) / 60.0;
 
     Ok(Some(TransactionDistribution {
-        summary: summary_from_agg(name.to_string(), &agg, window_minutes),
+        summary: summary_from_agg(name.to_string(), &agg, since_ts, now),
         buckets: distribution_buckets(&agg.buckets),
     }))
 }
@@ -424,7 +434,8 @@ const SPAN_BREAKDOWN_TRACES: i64 = 1000;
 
 // `IN`, not a join: transactions sharing a trace would count its spans twice.
 const SPAN_BREAKDOWN_SQL: &str =
-    "SELECT s.op AS op, s.description AS description, s.duration_ms AS duration_ms \
+    "SELECT substr(s.op, 1, 512) AS op, substr(s.description, 1, 512) AS description, \
+            s.duration_ms AS duration_ms \
      FROM spans s \
      WHERE s.project_id = ?1 AND s.timestamp >= ?3 AND s.duration_ms IS NOT NULL \
        AND s.trace_id IN (SELECT e.trace_id FROM events e \
@@ -1353,5 +1364,57 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// Events per minute of `/t`, from the list and from the detail page.
+    async fn tpms(pool: &crate::db::DbPool, since_ts: i64) -> [f64; 2] {
+        let list = list_transactions(pool, 1, since_ts, "count", None)
+            .await
+            .unwrap();
+        let detail = transaction_distribution(pool, 1, "/t", since_ts)
+            .await
+            .unwrap()
+            .unwrap();
+        let listed = list.iter().find(|t| t.name == "/t").unwrap();
+        [listed.tpm, detail.summary.tpm]
+    }
+
+    /// `tpms` read the clock between `before` and now.
+    fn assert_rate_since(tpm: f64, count: i64, start: i64, before: i64) {
+        let after = chrono::Utc::now().timestamp();
+        let rate = |now: i64| count as f64 / ((now - start) as f64 / 60.0);
+        assert!(
+            (rate(after)..=rate(before)).contains(&tpm),
+            "{tpm} outside {}..={}",
+            rate(after),
+            rate(before)
+        );
+    }
+
+    #[tokio::test]
+    async fn all_time_throughput_starts_at_the_first_bucket() {
+        let pool = open_test_db().await;
+        let before = chrono::Utc::now().timestamp();
+        let first = before / 3600 * 3600 - 10 * 3600;
+        insert_metric_hour(&pool, 1, "/t", first + 3600, 300, 6).await;
+        insert_metric_hour(&pool, 1, "/t", first, 300, 6).await;
+        insert_metric_hour(&pool, 1, "/older", first - 100 * 3600, 1, 6).await;
+
+        for tpm in tpms(&pool, 0).await {
+            assert_rate_since(tpm, 600, first, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_throughput_divides_by_the_floored_window() {
+        let pool = open_test_db().await;
+        let before = chrono::Utc::now().timestamp();
+        let hour = before / 3600 * 3600;
+        insert_metric_hour(&pool, 1, "/t", hour, 600, 6).await;
+
+        // One second before an hour boundary, so nearly a full hour is floored away.
+        for tpm in tpms(&pool, hour - 1).await {
+            assert_rate_since(tpm, 600, hour - 3600, before);
+        }
     }
 }

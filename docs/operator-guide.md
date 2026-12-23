@@ -92,7 +92,9 @@ token = ""                        # lettermint / postmark API token (required wh
 
 All fields have sane defaults, but two combinations refuse startup: no auth at all (set `server.admin_token`, configure `[auth.oauth]`, or accept the no-auth posture on a loopback bind with `no_auth_loopback_acknowledged = true`), and open mode on a non-loopback `ingest_bind` with `rate_limit = 0` (set a rate limit, switch to `mode = "closed"`, or set `open_ingest_unlimited_acknowledged = true`). For any non-loopback deployment you'll also want `external_url` set and `force_secure_cookies = true` so session cookies get the `Secure` flag.
 
-The ingest auth-failure limiter and the admin per-IP limiter key on the client address. Behind a reverse proxy that address is the proxy's unless `trusted_proxies` lists it, so every client shares one bucket and a single noisy SDK can lock out all of them; Stackpit logs one error the first time it sees `X-Forwarded-For` or `X-Real-IP` from a peer it doesn't trust.
+The ingest auth-failure limiter and the admin per-IP limiter key on the client address. Behind a reverse proxy that address is the proxy's unless `trusted_proxies` lists it, so every client shares one bucket and a single noisy SDK can lock out all of them; Stackpit logs one error the first time it sees `X-Forwarded-For` or `X-Real-IP` from a peer it doesn't trust. For a tunnel, add the tunnel to `server.trusted_proxies` and have it forward `X-Forwarded-For`, or one bad client uses up the failure budget for everyone behind it.
+
+Put a reverse proxy with a request-header timeout in front of the ingest listener. Stackpit doesn't time out a client that sends its request headers slowly or never finishes them, so such connections stay open until the client closes them. In HAProxy the setting is `timeout http-request`, in nginx `client_header_timeout`.
 
 **Filter modes — what `open` vs `closed` controls is ingest admission, not event filtering:**
 
@@ -130,7 +132,7 @@ Do take the numbers with a grain of salt: they're from a single machine and one 
 
 ### SQLite: admin writes share the ingest writer
 
-On SQLite, admin and web UI writes intentionally go through the same single write connection as the ingest writer, since SQLite only allows one writer at a time. A long-running admin bulk operation (a large delete, org reconciliation) therefore holds that connection and delays ingest flushes behind it. The writer tolerates a stall only so far: each flush attempt waits up to 5 seconds for the connection, and a failed batch gets four attempts in total, so a bulk write that blocks ingest for roughly 20 seconds causes events to be dropped (with accounting, logged as "dropping N events after repeated flush failures"). If your ingest rate matters, schedule bulk cleanup and large deletes off-peak. PostgreSQL deployments are unaffected: admin writes use a separate connection there.
+On SQLite, admin and web UI writes intentionally go through the same single write connection as the ingest writer, since SQLite only allows one writer at a time. A long-running admin write (org reconciliation, say) therefore holds that connection and delays ingest flushes behind it. The writer tolerates a stall only so far: each flush attempt waits up to 5 seconds for the connection, and a failed batch gets four attempts in total, so a bulk write that blocks ingest for roughly 20 seconds causes events to be dropped (with accounting, logged as "dropping N events after repeated flush failures"). Deletes of events, issues, projects and organizations keep each hold short: they remove 500 rows per transaction and pause 100 ms in between so ingest gets its turn. They run one at a time, and a delete you started finishes even if you close the browser tab. A large one still adds load for as long as it runs, so if your ingest rate matters, schedule it off-peak. PostgreSQL deployments are unaffected: admin writes use a separate connection there.
 
 ## Retention
 
@@ -339,7 +341,7 @@ The `admin_token` sits above all of this as a superuser. It sees every org (incl
 
 If your IdP reports organization membership on its claims, stackpit maps those orgs and roles in on login, so you don't manage membership in two places. This is built around [Forseti](https://git.gofranz.com/franz/forseti)'s `orgs` claim, and any IdP that emits the same shape works.
 
-To turn it on, add `orgs` to `scopes` under `[auth.oauth]` (alongside `openid email profile`) and make sure the IdP is registered to grant it. Without the scope the claim never arrives, and stackpit logs a warning and falls back to personal-orgs-only.
+To turn it on, add `orgs` to `scopes` under `[auth.oauth]` (alongside `openid email profile`) and make sure the IdP is registered to grant it. Without the scope the claim never arrives, and stackpit falls back to personal-orgs-only. If the scope is listed and the claim is still missing, it also logs a warning.
 
 On each login stackpit reads the full `orgs` claim (the user's memberships, each with a role) and reconciles:
 
@@ -406,6 +408,10 @@ Email goes through [polymail](https://github.com/franzos/polymail-rs) and suppor
 - **SMTP** has no single token: its credential is a connection block (`host`, `port`, `tls`, `user`, `pass`). That's inherently instance-wide, so it lives once under `[email]` (with `provider = "smtp"`) rather than on each integration. An SMTP integration therefore carries no per-integration token and no From of its own: it sends as the instance `from_address`/`from_name`, which must be set, and needs a recipient per project. The provider dropdown only offers SMTP once the instance `provider` is itself `smtp`.
 
 For a single shared mailer, set `[email] lock = true`: the provider and sender come from `[email]`, and integrations then only choose the recipient. A locked mailer with no `from_address` refuses to start; so does a locked API provider with an empty `token`/`api_key`. (`provider = "smtp"` always carries its `host`, since it's a required field of the provider block.)
+
+**Recipients on the instance credential.** An integration that sends on the instance credential (no token of its own, SMTP, or `lock = true`) may only mail the verified address of a member of the organization, or an address on the domain of the instance `from_address`. If that is a public mail domain such as `gmail.com`, everyone on it is admitted. An integration with its own token may mail anyone, and superusers are exempt. A recipient is a bare address without a display name.
+
+The check runs when a recipient is set or changed. An address that is already stored isn't checked again, so it keeps receiving mail after the member leaves, after `lock` is set, or when the integration's token can no longer be decrypted (a changed `STACKPIT_MASTER_KEY`) and the instance credential takes over.
 
 **SMTP against a local sink.** For local testing (mailcrab, MailHog, MailSlurper), point SMTP at the sink's plaintext port with TLS off:
 

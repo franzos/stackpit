@@ -83,14 +83,13 @@ pub async fn create_alert_rule(
         .map(|s| s.trim().to_string());
 
     if let Some(pid) = project_id {
-        if active_org.role.is_some()
-            && crate::queries::orgs::assert_project_in_org(
-                &state.pool,
-                pid as i64,
-                active_org.session_org_id,
-            )
-            .await
-            .is_err()
+        if crate::queries::orgs::assert_project_in_org(
+            &state.pool,
+            pid as i64,
+            active_org.session_org_id,
+        )
+        .await
+        .is_err()
         {
             return render_page(
                 &state,
@@ -230,14 +229,13 @@ pub async fn create_digest_schedule(
         .and_then(|s| s.trim().parse().ok());
 
     if let Some(pid) = project_id {
-        if active_org.role.is_some()
-            && crate::queries::orgs::assert_project_in_org(
-                &state.pool,
-                pid as i64,
-                active_org.session_org_id,
-            )
-            .await
-            .is_err()
+        if crate::queries::orgs::assert_project_in_org(
+            &state.pool,
+            pid as i64,
+            active_org.session_org_id,
+        )
+        .await
+        .is_err()
         {
             return render_page(
                 &state,
@@ -331,7 +329,7 @@ pub async fn test_digest_schedule(
     // Representative window: since the last send, or one interval back if it has
     // never sent. `now` is passed in so the preview matches a real cycle.
     let now = chrono::Utc::now().timestamp();
-    let period_start = if schedule.last_sent > 0 {
+    let period_start = if schedule.last_sent > schedule.created_at {
         schedule.last_sent
     } else {
         now - schedule.interval_secs
@@ -616,5 +614,146 @@ mod tests {
                 "alerts notify row ({locale}) leaked a missing localization key: {html}"
             );
         }
+    }
+
+    fn en_chrome() -> Chrome {
+        Chrome(PageChrome::new(
+            "csrf".into(),
+            langid!("en"),
+            "/web/projects/".into(),
+        ))
+    }
+
+    async fn page(resp: axum::response::Response) -> String {
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn superuser_rule_for_a_foreign_project_is_refused() {
+        let pool = crate::db::open_test_pool().await;
+        queries::test_helpers::insert_foreign_project(&pool, 42).await;
+        let (state, _chans) = AppState::for_test(pool.clone());
+
+        let rule = create_alert_rule(
+            State(state.clone()),
+            en_chrome(),
+            ActiveOrg::bare(1, None),
+            Form(CreateAlertRuleForm {
+                project_id: Some("42".into()),
+                fingerprint: None,
+                threshold_count: 1,
+                window_secs: 60,
+                cooldown_secs: None,
+            }),
+        )
+        .await;
+        let digest = create_digest_schedule(
+            State(state),
+            en_chrome(),
+            ActiveOrg::bare(1, None),
+            Form(CreateDigestForm {
+                project_id: Some("42".into()),
+                interval_secs: 3600,
+            }),
+        )
+        .await;
+
+        let rules = queries::alerts::list_alert_rules(&pool, None, None)
+            .await
+            .unwrap();
+        let digests = queries::alerts::list_digest_schedules(&pool, None)
+            .await
+            .unwrap();
+        assert_eq!((rules.len(), digests.len()), (0, 0));
+        for html in [page(rule).await, page(digest).await] {
+            assert!(html.contains("project not found or access denied"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_digest_preview_covers_one_interval() {
+        let pool = crate::db::open_test_pool().await;
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query("INSERT INTO projects (project_id, name, org_id) VALUES (7, 'web', 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let integration = queries::integrations::create_integration(
+            &pool,
+            1,
+            "hooks",
+            "webhook",
+            Some("https://hooks.test/x"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        queries::integrations::activate_project_integration(
+            &pool,
+            7,
+            integration,
+            true,
+            true,
+            None,
+            None,
+            None,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        queries::test_helpers::insert_test_event(
+            &pool,
+            "e1",
+            7,
+            now - 100,
+            Some("fp"),
+            Some("error"),
+            Some("E"),
+        )
+        .await;
+        queries::test_helpers::insert_test_issue(
+            &pool,
+            "fp",
+            7,
+            Some("E"),
+            Some("error"),
+            now - 100,
+            now - 100,
+            1,
+            "unresolved",
+        )
+        .await;
+        let id = queries::alerts::create_digest_schedule(&pool, 1, Some(7), 3600)
+            .await
+            .unwrap();
+
+        let (state, mut chans) = AppState::for_test(pool);
+        let resp = test_digest_schedule(
+            State(state),
+            en_chrome(),
+            ActiveOrg::bare(1, None),
+            Path(id),
+        )
+        .await;
+
+        let digest = chans
+            .notify_rx
+            .try_recv()
+            .expect("preview queued")
+            .digest
+            .expect("digest payload");
+        assert_eq!(digest.period_end - digest.period_start, 3600);
+        assert!(!digest.sample, "real activity must not fall back to sample");
+        assert!(
+            page(resp).await.contains("Never"),
+            "a fresh digest has not been sent"
+        );
     }
 }

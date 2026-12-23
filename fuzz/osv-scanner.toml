@@ -1,8 +1,8 @@
-# Accepted advisories with no fixed release; mirrors the ignore list in deny.toml.
+# Accepted advisories; mirrors the ignore list in deny.toml.
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2023-0071"
-reason = "rsa via openidconnect: Marvin attack targets RSA decryption; Stackpit only verifies RS256 signatures with public keys"
+reason = "rsa via openidconnect: Marvin attack targets RSA decryption; Stackpit only verifies RS256/384/512 and PS256/384/512 signatures with public keys"
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0387"
@@ -10,7 +10,7 @@ reason = "crypto-bigint 0.5 via elliptic-curve 0.13: timing leaks on secret oper
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0620"
-reason = "curve25519-dalek 4.1.3: the affected AVX-512 backend only builds on a nightly compiler; the fix ships only in 5.1"
+reason = "curve25519-dalek 4.1.3: the affected AVX-512 backend only builds on a nightly compiler, which cargo-fuzz uses, but no fuzz target verifies Ed25519; the fix ships only in 5.1"
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0543"

@@ -54,16 +54,6 @@ pub(crate) fn like_contains(needle: &str) -> String {
     format!("%{escaped}%")
 }
 
-/// Wrap a search term as a `term%` LIKE pattern, escaping the LIKE
-/// metacharacters with `\`. Callers must keep the matching `ESCAPE '\\'` clause.
-pub(crate) fn like_prefix(needle: &str) -> String {
-    let escaped = needle
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("{escaped}%")
-}
-
 /// Length of a W3C/Sentry trace id in hex characters.
 pub const TRACE_ID_LEN: usize = 32;
 
@@ -81,27 +71,32 @@ pub fn trace_id_candidate(input: &str) -> Option<String> {
     {
         return None;
     }
-    // Stored ids are lowercase hex, and both `=` and PostgreSQL's `LIKE` are
-    // case-sensitive.
+    // Stored ids are lowercase hex, and the comparison is case-sensitive.
     Some(trimmed.to_ascii_lowercase())
 }
 
-/// Push a trace-id match on `column`. A full id compares with `=` so it rides
-/// the trace index; a shorter one falls back to a prefix `LIKE`, which does not.
+/// Push a trace-id match on `column`: `=` for a full id, a range for a prefix.
+/// Both can seek the trace index. `g` sorts after every hex digit, so it ends the range.
 /// `column` is `&'static str` so no caller can route input into the SQL text.
 pub(crate) fn push_trace_id_predicate(
     qb: &mut sqlx::QueryBuilder<crate::db::Db>,
     column: &'static str,
     trace_id: &str,
 ) {
-    qb.push(column);
     if trace_id.len() >= TRACE_ID_LEN {
+        qb.push(column);
         qb.push(" = ");
         qb.push_bind(trace_id.to_string());
     } else {
-        qb.push(" LIKE ");
-        qb.push_bind(like_prefix(trace_id));
-        qb.push(" ESCAPE '\\'");
+        qb.push("(");
+        qb.push(column);
+        qb.push(" >= ");
+        qb.push_bind(trace_id.to_string());
+        qb.push(" AND ");
+        qb.push(column);
+        qb.push(" < ");
+        qb.push_bind(format!("{trace_id}g"));
+        qb.push(")");
     }
 }
 
@@ -139,6 +134,74 @@ pub(crate) mod test_helpers {
     /// Spins up a throwaway test DB with the full schema applied.
     pub async fn open_test_db() -> DbPool {
         db::open_test_pool().await
+    }
+
+    /// Inserts a project owned by org 5, for tests acting as org 1.
+    pub async fn insert_foreign_project(pool: &DbPool, project_id: i64) {
+        sqlx::query(sql!(
+            "INSERT INTO organizations (org_id, slug, name) VALUES (5, 'acme', 'Acme')
+             ON CONFLICT (org_id) DO NOTHING"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sql!(
+            "INSERT INTO projects (project_id, org_id) VALUES (?1, 5)"
+        ))
+        .bind(project_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Gives a project an alert rule, a digest schedule and an integration link in `org_id`.
+    pub async fn insert_alerting_rows(pool: &DbPool, project_id: i64, org_id: i64) {
+        sqlx::query(sql!(
+            "INSERT INTO alert_rules (org_id, project_id, trigger_kind) VALUES (?1, ?2, 'threshold')"
+        ))
+        .bind(org_id)
+        .bind(project_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sql!(
+            "INSERT INTO digest_schedules (org_id, project_id, interval_secs) VALUES (?1, ?2, 3600)"
+        ))
+        .bind(org_id)
+        .bind(project_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let integration: i64 = sqlx::query_scalar(sql!(
+            "INSERT INTO integrations (org_id, name, kind, url) VALUES (?1, 'hook', 'webhook', 'http://x') RETURNING id"
+        ))
+        .bind(org_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(sql!(
+            "INSERT INTO project_integrations (project_id, integration_id) VALUES (?1, ?2)"
+        ))
+        .bind(project_id)
+        .bind(integration)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// The org of the project, its alert rule and its digest schedule, then its integration link count.
+    pub async fn alerting_rows(pool: &DbPool, project_id: i64) -> (i64, i64, i64, i64) {
+        sqlx::query_as(sql!(
+            "SELECT p.org_id,
+                    (SELECT org_id FROM alert_rules WHERE project_id = p.project_id),
+                    (SELECT org_id FROM digest_schedules WHERE project_id = p.project_id),
+                    (SELECT COUNT(*) FROM project_integrations WHERE project_id = p.project_id)
+             FROM projects p WHERE p.project_id = ?1"
+        ))
+        .bind(project_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
     }
 
     /// Inserts a test event with a zstd-compressed payload.
@@ -185,6 +248,33 @@ pub(crate) mod test_helpers {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    /// Rows for a delete that needs a second chunk; a literal on SQLite, so the count holds if the limit grows.
+    #[cfg(feature = "sqlite")]
+    pub const OVER_ONE_CHUNK: i64 = 501;
+    #[cfg(not(feature = "sqlite"))]
+    pub const OVER_ONE_CHUNK: i64 = super::retention::CHUNK_LIMIT + 1;
+
+    /// Inserts `n` error events of one issue in project 1.
+    pub async fn bulk_insert_error_events(
+        pool: &DbPool,
+        n: i64,
+        received_at: i64,
+        fingerprint: &str,
+    ) {
+        sqlx::query(sql!(
+            "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?1)
+             INSERT INTO events (event_id, item_type, project_id, public_key, timestamp, received_at, fingerprint)
+             SELECT 'bulk-' || x, 'event', 1, 'testkey', ?2, ?2, ?3 FROM seq"
+        ))
+        .bind(n)
+        .bind(received_at)
+        .bind(fingerprint)
+        .execute(pool)
+        .await
+        .unwrap();
+        insert_missing_test_payloads(pool).await;
     }
 
     /// Inserts the `event_payloads` row for an existing event.
@@ -493,7 +583,7 @@ pub(crate) mod test_helpers {
         ("events", "idx_events_type_time", "2340000 200000 2"),
         ("events", "idx_events_level", "2340000 78000 30000 2"),
         ("events", "idx_events_received", "2340000 2"),
-        ("events", "idx_events_fingerprint", "2340000 2000 2"),
+        ("events", "idx_events_fingerprint", "200000 6700 33 2"),
         ("events", "idx_events_monitor", "20000 2000 1000 1"),
         ("events", "idx_events_parent", "5000 2"),
         (
@@ -643,6 +733,5 @@ mod tests {
     #[test]
     fn like_patterns_escape_their_metacharacters() {
         assert_eq!(like_contains("100%_x"), "%100\\%\\_x%");
-        assert_eq!(like_prefix("a\\b"), "a\\\\b%");
     }
 }

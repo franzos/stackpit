@@ -114,7 +114,7 @@ pub async fn handler(
     let since_ts = period_to_timestamp(&period).map(|ts| ts.div_euclid(86400) * 86400);
 
     let releases: Vec<ReleaseHealthRow> =
-        queries::releases::get_release_health(&ctx.pool, ctx.project_id, since_ts, sort)
+        queries::releases::get_release_health(&ctx.pool, ctx.project_id, since_ts, sort, None)
             .await?
             .into_iter()
             .map(ReleaseHealthRow::from)

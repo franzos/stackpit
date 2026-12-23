@@ -41,6 +41,7 @@ struct IssueListTemplate {
     environments: Vec<String>,
     filter_qs: String,
     base_qs: String,
+    clear_tag_qs: String,
     nav: ProjectNavCounts,
     chart_data: String,
     // fingerprint -> inline trend sparkline SVG for the rows on this page.
@@ -159,18 +160,18 @@ async fn issue_or_transaction_handler(
         None => std::collections::HashMap::new(),
     };
 
-    let (base_qs, filter_qs) = build_filter_qs(
-        &[
-            ("query", &query_str),
-            ("level", &level_str),
-            ("status", &status_str),
-            ("release", &release_str),
-            ("environment", &environment_str),
-            ("tag", &tag_str),
-            ("period", &period_str),
-        ],
-        &sort_str,
-    );
+    let mut filters: Vec<(&str, &str)> = vec![
+        ("query", &query_str),
+        ("level", &level_str),
+        ("status", &status_str),
+        ("release", &release_str),
+        ("environment", &environment_str),
+        ("tag", &tag_str),
+        ("period", &period_str),
+    ];
+    let (base_qs, filter_qs) = build_filter_qs(&filters, &sort_str);
+    filters.retain(|(name, _)| *name != "tag");
+    let (_, clear_tag_qs) = build_filter_qs(&filters, &sort_str);
 
     Ok(render_template(&IssueListTemplate {
         project_id,
@@ -187,6 +188,7 @@ async fn issue_or_transaction_handler(
         environments,
         filter_qs,
         base_qs,
+        clear_tag_qs,
         nav,
         chart_data,
         sparks,
@@ -246,6 +248,7 @@ mod tests {
             environments: vec!["production".into(), "staging".into()],
             filter_qs: String::new(),
             base_qs: String::new(),
+            clear_tag_qs: String::new(),
             nav: ProjectNavCounts {
                 label: "Proj".into(),
                 ..Default::default()
@@ -258,5 +261,40 @@ mod tests {
         assert!(!out.contains(crate::i18n::MISSING_PREFIX));
         assert!(out.contains("<svg class=\"spark\"><rect/></svg>"));
         assert!(out.contains("fp-has") && out.contains("fp-none"));
+    }
+
+    #[tokio::test]
+    async fn clearing_the_tag_keeps_every_other_filter_encoded() {
+        let pool = crate::db::open_test_pool().await;
+        let params: ListParams = serde_urlencoded::from_str(
+            "query=a%26b&status=&release=app%401%2B2&environment=prod&tag=browser%3DFirefox&period=30d&sort=first_seen",
+        )
+        .unwrap();
+        let resp = issue_or_transaction_handler(
+            &pool,
+            &NavCountsCache::default(),
+            1,
+            params,
+            "event",
+            PageChrome::new(String::new(), langid!("en"), "/web/projects/1/".into()),
+        )
+        .await
+        .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8_lossy(&body);
+        let banner = html.split("active-filter").nth(1).expect("tag banner");
+        let href = banner
+            .split("href=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("clear link")
+            .replace("&#38;", "&")
+            .replace("&amp;", "&");
+        assert_eq!(
+            href,
+            "/web/projects/1/?&query=a%26b&level=&status=&release=app%401%2B2&environment=prod&period=30d&sort=first_seen"
+        );
     }
 }

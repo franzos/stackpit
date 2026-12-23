@@ -104,6 +104,16 @@ fn main() -> anyhow::Result<()> {
         return cli::init::run(&config_path);
     }
 
+    // Before the config is loaded, so its warnings are printed.
+    if let Command::Serve { .. } = cli.command {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "stackpit=info,tower_http=info".into()),
+            )
+            .init();
+    }
+
     // An explicit --config that doesn't exist is a hard error; a missing default
     // path falls back to built-in defaults so a fresh checkout still boots.
     let config = config::Config::load(&config_path, cli.config.is_some())?;
@@ -113,13 +123,6 @@ fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Command::Serve { ingest_only } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| "stackpit=info,tower_http=info".into()),
-                )
-                .init();
-
             config::warn_if_group_or_world_readable(&config_path);
             config.warn_insecure_setup();
 

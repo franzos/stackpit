@@ -32,7 +32,7 @@
   {% if !tag.is_empty() %}
     <div class="active-filter">
       {{ chrome.t("issues-list-filtered-by-tag") }} <strong>{{ tag }}</strong>
-      <a href="/web/projects/{{ project_id }}/?{% if !query.is_empty() %}query={{ query }}&amp;{% endif %}{% if !level.is_empty() %}level={{ level }}&amp;{% endif %}{% if !status.is_empty() %}status={{ status }}&amp;{% endif %}{% if !release.is_empty() %}release={{ release }}&amp;{% endif %}{% if !sort.is_empty() %}sort={{ sort }}&amp;{% endif %}{% if !period.is_empty() %}period={{ period }}{% endif %}"
+      <a href="/web/projects/{{ project_id }}/?{{ clear_tag_qs }}"
          title="{{ chrome.t("issues-list-clear-tag") }}"
          aria-label="{{ chrome.t("issues-list-clear-tag") }}">×</a>
     </div>

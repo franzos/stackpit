@@ -496,16 +496,26 @@ pub async fn delete_project(
         Err(r) => return r,
     };
 
-    match queries::projects::delete_project(&state.writer_pool, project_id).await {
-        Ok(()) => {
-            // Flush the auth cache or ingestion keeps working until the entry expires.
+    let owned = state.clone();
+    let deleted = crate::util::run_to_completion(async move {
+        let forget_keys = || {
             crate::ingest::auth::invalidate_project(
-                &state.auth_cache,
-                &state.negative_auth_cache,
+                &owned.auth_cache,
+                &owned.negative_auth_cache,
                 project_id,
             );
-            axum::response::Redirect::to("/web/projects/").into_response()
-        }
+        };
+        queries::projects::archive_project(&owned.writer_pool, project_id).await?;
+        forget_keys();
+        queries::projects::delete_project(&owned.writer_pool, project_id).await?;
+        // Again, for a request that read the status before the archive and cached it after.
+        forget_keys();
+        Ok(())
+    })
+    .await;
+
+    match deleted {
+        Ok(()) => axum::response::Redirect::to("/web/projects/").into_response(),
         Err(e) => {
             render_general(
                 &state,
@@ -1047,6 +1057,7 @@ async fn render_sourcemaps(
 mod tests {
     use super::*;
     use crate::queries::orgs::{Membership, OrgListItem};
+    use crate::queries::test_helpers::*;
 
     fn org(id: i64, personal: bool) -> OrgListItem {
         OrgListItem {
@@ -1501,5 +1512,88 @@ mod tests {
             [(true, false), (false, true), (false, false), (false, false)]
         );
         assert_eq!(view.rows[0].label, "Errors");
+    }
+
+    /// Project 1 with more events than one delete chunk holds.
+    async fn state_with_project() -> AppState {
+        let pool = open_test_db().await;
+        sqlx::query("INSERT INTO projects (project_id, org_id) VALUES (1, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        bulk_insert_error_events(&pool, OVER_ONE_CHUNK, 100, "fp-bulk").await;
+        let state = AppState::for_test(pool).0;
+        cache_key(&state);
+        state
+    }
+
+    fn cache_key(state: &AppState) {
+        state.auth_cache.insert(
+            "k".into(),
+            crate::ingest::auth::CacheEntry {
+                project_id: 1,
+                status: crate::domain::ProjectStatus::Active,
+                inserted_at: std::time::Instant::now(),
+            },
+        );
+    }
+
+    async fn delete(state: &AppState) -> axum::response::Response {
+        delete_project(
+            State(state.clone()),
+            ActiveOrg::with_memberships(SYSTEM_ORG_ID, None, Vec::new()),
+            None,
+            Chrome(PageChrome::new(
+                "csrf".into(),
+                unic_langid::langid!("en"),
+                "/".into(),
+            )),
+            ProjectPath(1),
+        )
+        .await
+    }
+
+    /// Resolves once `table` holds fewer than `rows` rows.
+    async fn fewer_than(state: &AppState, table: &'static str, rows: i64) {
+        while count_rows(&state.pool, table).await >= rows {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_project_delete_finishes_and_clears_the_auth_cache() {
+        let state = state_with_project().await;
+        tokio::select! {
+            _ = delete(&state) => panic!("answered before the request was dropped"),
+            () = fewer_than(&state, "events", OVER_ONE_CHUNK) => {}
+        }
+        cache_key(&state);
+
+        let finished = async {
+            fewer_than(&state, "projects", 1).await;
+            while !state.auth_cache.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), finished)
+            .await
+            .expect("the delete runs on and drops the cached key");
+        assert_eq!(count_rows(&state.pool, "events").await, 0);
+    }
+
+    #[tokio::test]
+    async fn project_delete_archives_first() {
+        let state = state_with_project().await;
+        let during = async {
+            fewer_than(&state, "events", OVER_ONE_CHUNK).await;
+            let status: String = sqlx::query_scalar("SELECT status FROM projects")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+            (status, state.auth_cache.is_empty())
+        };
+        let (resp, during) = tokio::join!(delete(&state), during);
+        assert_eq!(resp.status(), axum::http::StatusCode::SEE_OTHER);
+        assert_eq!(during, ("archived".to_string(), true));
     }
 }

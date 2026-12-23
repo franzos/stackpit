@@ -14,9 +14,9 @@ fuzz_target!(|input: (&str, &[u8])| {
     let (s, raw) = input;
 
     if let Some((auth, project_id)) = extract_from_dsn(s) {
-        // The accepted key is exactly the userinfo part of the DSN.
-        assert!(!auth.sentry_key.contains('@'));
-        assert!(s.contains(&format!("{}@", auth.sentry_key)));
+        // The accepted key is the userinfo part of the DSN, up to a legacy secret.
+        assert!(!auth.sentry_key.contains(['@', ':']));
+        assert!(s.contains(&format!("://{}", auth.sentry_key)));
         assert!(s.contains(&project_id.to_string()));
     }
 

@@ -129,6 +129,8 @@ expression: "crate::html::redact_versions(tmpl_for(\"en\").render().unwrap())"
     </div>
   </div>
 
+  
+
   <form class="filter-form" method="get" action="/web/projects/">
     
     <input class="input"

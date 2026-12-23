@@ -42,6 +42,18 @@ pub async fn authenticate_and_prefilter(
     project_id: u64,
     addr: std::net::SocketAddr,
 ) -> Result<SentryAuth, PreBodyReject> {
+    let client_ip = check_failure_budget(state, headers, addr)?;
+    let key = super::auth::request_key(headers, uri);
+    authenticate_key_and_prefilter(state, headers, key, project_id, client_ip.as_deref()).await
+}
+
+/// Returns the client IP, or a 429 once that IP has spent its auth-failure budget.
+#[allow(clippy::result_large_err)]
+pub fn check_failure_budget(
+    state: &AppState,
+    headers: &HeaderMap,
+    addr: std::net::SocketAddr,
+) -> Result<Option<String>, PreBodyReject> {
     // Per-IP auth-failure cutoff: an IP flooding bad keys is rejected before any DB lookup, and successful auth records nothing so a valid key is never limited.
     let client_ip = network::extract_client_ip(headers, Some(addr), &state.trusted_proxies);
     if let Some(ip) = client_ip.as_deref() {
@@ -51,13 +63,24 @@ pub async fn authenticate_and_prefilter(
             ));
         }
     }
+    Ok(client_ip)
+}
 
-    let auth = match super::auth::authenticate(state, headers, uri, project_id).await {
+/// [`authenticate_and_prefilter`] for a key the caller looked up; the caller runs [`check_failure_budget`] first.
+#[allow(clippy::result_large_err)]
+pub async fn authenticate_key_and_prefilter(
+    state: &AppState,
+    headers: &HeaderMap,
+    key: Option<SentryAuth>,
+    project_id: u64,
+    client_ip: Option<&str>,
+) -> Result<SentryAuth, PreBodyReject> {
+    let auth = match super::auth::authenticate(state, key, project_id).await {
         Ok(auth) => auth,
         Err(resp) => {
             // Only client-fault denials spend the budget; a 500 is our own DB outage.
             if is_client_fault(resp.status()) {
-                if let Some(ip) = client_ip.as_deref() {
+                if let Some(ip) = client_ip {
                     state.ingest_failure_limiter.record_failure(ip);
                 }
             }
@@ -69,7 +92,7 @@ pub async fn authenticate_and_prefilter(
         headers,
         &auth.sentry_key,
         project_id,
-        client_ip.as_deref(),
+        client_ip,
     )?;
     Ok(auth)
 }

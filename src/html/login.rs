@@ -199,7 +199,7 @@ fn error_message(locale: &LanguageIdentifier, code: &str) -> String {
                 // render a generic message so we never echo arbitrary input into HTML.
                 tracing::warn!(
                     target: "stackpit::auth",
-                    code = %other,
+                    code = ?other,
                     "login redirect carried unknown error code; rendering generic message",
                 );
                 "login-error-generic"
@@ -436,6 +436,41 @@ mod tests {
                 "code `{code}` leaks the raw identifier into the rendered message: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn unknown_login_error_logs_one_line() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let en = default_locale();
+        let hostile = "x\r\n2026-01-01T00:00:00Z  INFO stackpit::auth: admin signed in";
+        // Registers the callsite first: a parallel test could otherwise cache it as disabled.
+        error_message(&en, hostile);
+
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || error_message(&en, hostile));
+
+        let logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("admin signed in"), "{logged:?}");
+        assert_eq!(logged.lines().count(), 1, "{logged:?}");
+        assert!(!logged.contains('\r'), "{logged:?}");
     }
 
     #[test]

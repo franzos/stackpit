@@ -220,6 +220,7 @@ pub(super) async fn get_release_health(
         project_id as u64,
         since_ts,
         crate::queries::releases::ReleaseHealthSort::Sessions,
+        None,
     )
     .await
     .map_err(|e| internal("get_release_health", format!("{e:#}")))?;

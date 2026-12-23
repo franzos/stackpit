@@ -184,7 +184,7 @@ impl SentryClient {
         &self,
         org: &str,
         project_slug: &str,
-        start: Option<&str>,
+        range: Option<(&str, &str)>,
         cursor: Option<&str>,
     ) -> Result<EventPage> {
         let mut url = format!(
@@ -192,8 +192,8 @@ impl SentryClient {
             self.base_url, org, project_slug
         );
 
-        if let Some(start) = start {
-            url.push_str(&format!("&start={start}"));
+        if let Some((start, end)) = range {
+            url.push_str(&format!("&start={start}&end={end}"));
         }
 
         if let Some(cursor) = cursor {

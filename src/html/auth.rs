@@ -102,7 +102,7 @@ pub async fn callback(
 
     if let Some(err) = q.error.as_deref() {
         tracing::warn!(
-            "OAuth callback returned error: {err} ({:?})",
+            "OAuth callback returned error: {err:?} ({:?})",
             q.error_description
         );
         return finish_with_error(&state, sanitize_oauth_error(err));
@@ -174,7 +174,12 @@ pub async fn callback(
         }
     }
 
-    warn_orgs_claim_absent_once(success.claims.orgs.is_none());
+    if orgs_claim_missing(
+        &state.config.auth.oauth.scopes,
+        success.claims.orgs.is_some(),
+    ) {
+        warn_orgs_claim_absent_once();
+    }
 
     let recon = match crate::orgs::reconcile::reconcile(
         &state.auth_pool,
@@ -423,11 +428,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
 }
 
+/// The claim only counts as missing when the `orgs` scope was requested.
+fn orgs_claim_missing(scopes: &[String], claim_present: bool) -> bool {
+    !claim_present && scopes.iter().any(|s| s == "orgs")
+}
+
 /// Emits the missing-orgs-claim warning exactly once per process lifetime.
-fn warn_orgs_claim_absent_once(absent: bool) {
+fn warn_orgs_claim_absent_once() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static WARNED: AtomicBool = AtomicBool::new(false);
-    if absent && !WARNED.swap(true, Ordering::Relaxed) {
+    if !WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             "OIDC id_token carried no `orgs` claim; org reconciliation disabled. \
              Is the `orgs` scope registered on this client in Hydra?"
@@ -453,7 +463,19 @@ fn is_email_conflict(err: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{login_error, sanitize_oauth_error};
+    use super::{login_error, orgs_claim_missing, sanitize_oauth_error};
+
+    #[test]
+    fn orgs_warning_needs_the_scope() {
+        let scopes = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let with_orgs = scopes(&["openid", "email", "orgs"]);
+
+        assert!(orgs_claim_missing(&with_orgs, false));
+        assert!(!orgs_claim_missing(&with_orgs, true));
+        for without in [scopes(&[]), scopes(&["openid", "email", "profile"])] {
+            assert!(!orgs_claim_missing(&without, false), "{without:?}");
+        }
+    }
 
     #[test]
     fn hostile_oauth_error_collapses_to_generic_and_builds_response() {

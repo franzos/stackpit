@@ -6,24 +6,20 @@ use crate::server::AppState;
 
 use super::error_response;
 
-/// Extract auth credentials from headers or query params, then validate against
-/// the DB (results cached to avoid a DB hit per request).
+/// The key a request carries in its headers or query params.
+pub fn request_key(headers: &HeaderMap, uri: &Uri) -> Option<SentryAuth> {
+    auth::extract_from_header(headers).or_else(|| auth::extract_from_query(uri.query()))
+}
+
+/// Validate a key against the DB (results cached to avoid a DB hit per request).
 #[allow(clippy::result_large_err)]
 pub async fn authenticate(
     state: &AppState,
-    headers: &HeaderMap,
-    uri: &Uri,
+    key: Option<SentryAuth>,
     project_id: u64,
 ) -> Result<SentryAuth, axum::response::Response> {
-    let auth = match auth::extract_from_header(headers)
-        .or_else(|| auth::extract_from_query(uri.query()))
-    {
-        Some(a) => a,
-        None => {
-            return Err(
-                error_response(StatusCode::UNAUTHORIZED, "missing sentry key").into_response(),
-            )
-        }
+    let Some(auth) = key else {
+        return Err(error_response(StatusCode::UNAUTHORIZED, "missing sentry key").into_response());
     };
 
     match auth::validate_project_key(state, &auth.sentry_key, project_id).await {

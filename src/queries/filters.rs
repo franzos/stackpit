@@ -8,6 +8,13 @@ use crate::filter::rules::{FilterAction, FilterField, FilterOperator};
 
 use super::types::RawFilterRule;
 
+/// Rate limits are stored in an `INTEGER` column, 32 bits wide on Postgres.
+const MAX_RATE_LIMIT: u32 = i32::MAX as u32;
+
+fn stored_rate_limit(value: i64) -> u32 {
+    value.clamp(0, i64::from(MAX_RATE_LIMIT)) as u32
+}
+
 // --- Generic helpers for simple (id, value) filter tables ---
 
 /// Read `(id, value_col)` pairs for a project, ordered by id.
@@ -128,12 +135,12 @@ pub async fn get_inbound_filters(
 /// Project-level rate limit, or 0 if none is configured.
 pub async fn get_rate_limit(pool: &crate::db::DbPool, project_id: u64) -> Result<u32> {
     let row = sqlx::query(sql!(
-        "SELECT max_events_per_minute FROM rate_limits WHERE project_id = ?1 AND public_key = ''"
+        "SELECT CAST(max_events_per_minute AS BIGINT) FROM rate_limits WHERE project_id = ?1 AND public_key = ''"
     ))
     .bind(project_id as i64)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|r| r.get::<i32, _>(0) as u32).unwrap_or(0))
+    Ok(row.map_or(0, |r| stored_rate_limit(r.get(0))))
 }
 
 /// Check if a fingerprint has been explicitly discarded in a project.
@@ -159,13 +166,13 @@ pub async fn list_discard_stats(
 ) -> Result<Vec<(String, String, u64)>> {
     #[cfg(feature = "sqlite")]
     let query = sql!(
-        "SELECT date, reason, SUM(count) FROM discard_stats
+        "SELECT date, reason, CAST(SUM(count) AS BIGINT) FROM discard_stats
          WHERE project_id = ?1 AND date >= date('now', '-7 days')
          GROUP BY date, reason ORDER BY date DESC, reason"
     );
     #[cfg(not(feature = "sqlite"))]
     let query = sql!(
-        "SELECT date, reason, SUM(count) FROM discard_stats
+        "SELECT date, reason, CAST(SUM(count) AS BIGINT) FROM discard_stats
          WHERE project_id = ?1 AND date >= (CURRENT_DATE - INTERVAL '7 days')::text
          GROUP BY date, reason ORDER BY date DESC, reason"
     );
@@ -272,6 +279,9 @@ pub async fn set_rate_limit(
     public_key: Option<&str>,
     max_events_per_minute: u32,
 ) -> Result<()> {
+    if max_events_per_minute > MAX_RATE_LIMIT {
+        anyhow::bail!("rate limit must be at most {MAX_RATE_LIMIT} events per minute");
+    }
     sqlx::query(
         sql!("INSERT INTO rate_limits (project_id, public_key, max_events_per_minute) VALUES (?1, ?2, ?3)
          ON CONFLICT(project_id, public_key) DO UPDATE SET max_events_per_minute = excluded.max_events_per_minute"),
@@ -477,14 +487,14 @@ pub async fn load_filter_data(pool: &crate::db::DbPool) -> Result<crate::filter:
     // Tier 2: rate limits
     {
         let rows = sqlx::query(
-            sql!("SELECT project_id, public_key, max_events_per_minute FROM rate_limits WHERE max_events_per_minute > 0"),
+            sql!("SELECT project_id, public_key, CAST(max_events_per_minute AS BIGINT) FROM rate_limits WHERE max_events_per_minute > 0"),
         )
         .fetch_all(pool)
         .await?;
         for row in &rows {
             let pid = row.get::<i64, _>(0) as u64;
             let pkey = row.get::<Option<String>, _>(1);
-            let limit = row.get::<i32, _>(2) as u32;
+            let limit = stored_rate_limit(row.get(2));
             let key = match pkey {
                 Some(k) if !k.is_empty() => format!("key:{k}"),
                 _ => format!("project:{pid}"),
@@ -764,6 +774,40 @@ mod tests {
 
         set_rate_limit(&pool, project_id, None, 0).await.unwrap();
         assert_eq!(get_rate_limit(&pool, project_id).await.unwrap(), 0);
+    }
+
+    // Postgres can't store a value this large in the column.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn stored_oversized_rate_limit_loads_clamped() {
+        let pool = open_test_db().await;
+        sqlx::query(sql!(
+            "INSERT INTO rate_limits (project_id, public_key, max_events_per_minute)
+             VALUES (1, '', 4294967295)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(get_rate_limit(&pool, 1).await.unwrap(), i32::MAX as u32);
+        let data = load_filter_data(&pool).await.unwrap();
+        assert_eq!(data.rate_limits["project:1"], i32::MAX as u32);
+    }
+
+    #[tokio::test]
+    async fn discard_stats_list_a_dropped_event() {
+        let pool = open_test_db().await;
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        for rule_id in [None, Some(1)] {
+            upsert_discard_stats(&pool, 1, "rate_limit", rule_id, &today, 1)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            list_discard_stats(&pool, 1).await.unwrap(),
+            vec![(today, "rate_limit".to_string(), 2)]
+        );
     }
 
     #[tokio::test]

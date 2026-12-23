@@ -172,6 +172,19 @@ fn non_empty(s: Option<String>) -> Option<String> {
     s.filter(|s| !s.is_empty())
 }
 
+/// Normalises a trace filter, blank being none. Passed through even when it is
+/// not trace-shaped: a typo should match nothing, not everything.
+pub fn parse_trace(trace: &str) -> Option<String> {
+    non_empty(Some(trace.trim().to_ascii_lowercase()))
+}
+
+/// Parses a `key=value` tag filter; `None` unless both sides are non-empty.
+pub fn parse_tag(tag: &str) -> Option<(String, String)> {
+    tag.split_once('=')
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+}
+
 /// Builds an [`EventFilter`] from the shared list params, treating blank
 /// fields as absent.
 pub fn event_filter_from_params(params: &ListParams) -> queries::types::EventFilter {
@@ -181,25 +194,18 @@ pub fn event_filter_from_params(params: &ListParams) -> queries::types::EventFil
         query: non_empty(params.query.clone()),
         sort: non_empty(params.sort.clone()),
         item_type: non_empty(params.item_type.clone()),
-        // Passed through even when it is not trace-shaped: a typo should come
-        // back as an empty list, not as the unfiltered one.
-        trace_id: non_empty(params.trace.as_ref().map(|t| t.trim().to_ascii_lowercase())),
+        trace_id: params.trace.as_deref().and_then(parse_trace),
+        monitor_slug: None,
         since_ts: None,
     }
 }
 
 /// Builds an [`IssueFilter`] from the shared list params for the given item
-/// type. `tag` is parsed `key=value` (both sides non-empty) or dropped.
+/// type. A malformed `tag` is dropped.
 pub fn issue_filter_from_params(
     params: &ListParams,
     item_type: &str,
 ) -> queries::types::IssueFilter {
-    let tag = params
-        .tag
-        .as_deref()
-        .and_then(|t| t.split_once('='))
-        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
-        .map(|(k, v)| (k.to_string(), v.to_string()));
     queries::types::IssueFilter {
         level: non_empty(params.level.clone()),
         status: non_empty(params.status.clone()),
@@ -208,7 +214,7 @@ pub fn issue_filter_from_params(
         item_type: Some(item_type.to_string()),
         release: non_empty(params.release.clone()),
         environment: non_empty(params.environment.clone()),
-        tag,
+        tag: params.tag.as_deref().and_then(parse_tag),
     }
 }
 
@@ -283,17 +289,20 @@ pub fn period_or_default(period: Option<&str>) -> String {
     }
 }
 
+/// The filters a browser default can fill in.
+const KEPT_WHEN_BLANK: [&str; 4] = ["period", "item_type", "status", "level"];
+
 /// Builds the query strings for pagination and filtering. `sort` belongs
 /// only in filter_qs, not in pagination links.
 ///
-/// Blank values drop out, with one exception: a blank `period` means "all time"
-/// rather than "unset", so it has to stay in the link. Dropping it would leave
-/// the next page with no `period` key at all, and the browser default would
-/// silently re-narrow the window the reader just widened.
+/// Blank values drop out, except for the [`KEPT_WHEN_BLANK`] filters: there a
+/// blank means "all" rather than "unset". Dropping it would leave the next page
+/// without the key, and the browser default would silently re-narrow the list
+/// the reader just widened.
 pub fn build_filter_qs(params: &[(&str, &str)], sort: &str) -> (String, String) {
     let mut base_parts = Vec::new();
     for (name, value) in params {
-        if !value.is_empty() || *name == "period" {
+        if !value.is_empty() || KEPT_WHEN_BLANK.contains(name) {
             base_parts.push(format!("&{}={}", name, urlencoded(value)));
         }
     }
@@ -416,6 +425,29 @@ mod tests {
 
         let (base_qs, _) = build_filter_qs(&[("query", "boom"), ("period", "14d")], "");
         assert_eq!(base_qs, "&query=boom&period=14d");
+    }
+
+    #[test]
+    fn pager_keeps_every_blank_filter_a_browser_default_could_fill() {
+        let keys = ["status", "level", "item_type", "period"];
+        let defaults = parse_defaults_cookie("status:resolved|level:error|item_type:event");
+        let (base_qs, filter_qs) = build_filter_qs(
+            &[
+                ("query", ""),
+                ("level", ""),
+                ("status", ""),
+                ("item_type", ""),
+                ("environment", ""),
+                ("tag", ""),
+            ],
+            "event_count",
+        );
+        assert_eq!(base_qs, "&level=&status=&item_type=");
+        assert_eq!(filter_qs, "&level=&status=&item_type=&sort=event_count");
+        assert_eq!(
+            defaults_redirect_url("/web/x/", Some(&filter_qs), &defaults, &keys),
+            None
+        );
     }
 
     #[test]

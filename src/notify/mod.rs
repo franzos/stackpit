@@ -191,10 +191,10 @@ async fn send_or_enqueue<F, Fut, E>(
     E: std::fmt::Display,
 {
     if let Err(e) = send().await {
-        tracing::warn!("notify: {name} ({kind}) failed, retrying: {e}");
+        tracing::warn!("notify: {name:?} ({kind}) failed, retrying: {e}");
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         if let Err(e2) = send().await {
-            tracing::warn!("notify: {name} ({kind}) retry failed, queueing: {e2}");
+            tracing::warn!("notify: {name:?} ({kind}) retry failed, queueing: {e2}");
             queue::enqueue_failed(pool, writer_pool, target, event, &e2.to_string()).await;
         }
     }
@@ -389,7 +389,7 @@ pub async fn run_dispatcher(
                 if let crate::domain::IntegrationKind::Email = kind {
                     let Some(email_cfg) = config.email.as_ref() else {
                         tracing::warn!(
-                            "notify: {name} (email) skipped; no [email] section configured"
+                            "notify: {name:?} (email) skipped; no [email] section configured"
                         );
                         return;
                     };
@@ -418,7 +418,7 @@ pub async fn run_dispatcher(
                 let url = match url {
                     Some(u) => u,
                     None => {
-                        tracing::warn!("notify: {name} ({kind_label}) has no url; skipping");
+                        tracing::warn!("notify: {name:?} ({kind_label}) has no url; skipping");
                         return;
                     }
                 };
@@ -427,7 +427,8 @@ pub async fn run_dispatcher(
                 let resolved = match crate::util::ssrf::check_ssrf(&url).await {
                     Ok(r) => r,
                     Err(msg) => {
-                        tracing::warn!("notify: {name} blocked by SSRF check: {msg}");
+                        tracing::warn!("notify: {name:?} blocked by SSRF check: {msg}");
+                        queue::enqueue_failed(&pool, &writer_pool, &target, &event, &msg).await;
                         return;
                     }
                 };
@@ -816,5 +817,62 @@ mod tests {
         ));
         // No env and no set, but a filter present: suppressed (prior behavior).
         assert!(!passes_env_set_filter(&[], None, Some("production")));
+    }
+
+    #[tokio::test]
+    async fn unresolvable_host_is_queued() {
+        let (pool, target) = queue_fixture().await;
+        sqlx::query(crate::db::sql!(
+            "UPDATE integrations SET url = 'https://hooks.invalid/secret' WHERE id = ?1"
+        ))
+        .bind(target.integration_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        queries::integrations::activate_project_integration(
+            &pool,
+            42,
+            target.integration_id,
+            true,
+            true,
+            None,
+            None,
+            None,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(sample_event()).await.unwrap();
+        drop(tx);
+        run_dispatcher(
+            rx,
+            pool.clone(),
+            pool.clone(),
+            None,
+            Arc::new(Config::default()),
+            Arc::new(NotifyRateLimiter::new(10, 10)),
+            crate::commercial::fully_licensed(),
+            NotifyRuntime::new(),
+        )
+        .await;
+
+        // The send runs in a spawned task, and a resolver may take seconds to give up.
+        let mut items = Vec::new();
+        for _ in 0..300 {
+            items = queries::notify_queue::list_for_org(&pool, 5, 50)
+                .await
+                .unwrap();
+            if !items.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(items.len(), 1);
+        let error = items[0].last_error.as_deref().unwrap();
+        assert!(error.starts_with("cannot resolve webhook host"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
     }
 }

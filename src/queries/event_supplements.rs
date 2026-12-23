@@ -130,6 +130,16 @@ pub async fn list_user_reports_for_event(
     Ok(reports)
 }
 
+/// The bare `timestamp` bounds give Postgres an index range; it can't derive one from the `OR`.
+const ADJACENT_EVENTS_SQL: &str = "SELECT
+        COALESCE((SELECT event_count FROM issues WHERE project_id = ?4 AND fingerprint = ?1), 0) AS total,
+        (SELECT event_id FROM events WHERE project_id = ?4 AND fingerprint = ?1 AND timestamp >= ?2
+         AND (timestamp > ?2 OR (timestamp = ?2 AND event_id < ?3))
+         ORDER BY timestamp ASC, event_id DESC LIMIT 1) AS prev_event_id,
+        (SELECT event_id FROM events WHERE project_id = ?4 AND fingerprint = ?1 AND timestamp <= ?2
+         AND (timestamp < ?2 OR (timestamp = ?2 AND event_id > ?3))
+         ORDER BY timestamp DESC, event_id ASC LIMIT 1) AS next_event_id";
+
 /// Find the prev/next events for navigation within an issue.
 /// `total` is the issue row's `event_count`, which can trail by one aggregation flush.
 pub async fn get_adjacent_events(
@@ -139,22 +149,13 @@ pub async fn get_adjacent_events(
     timestamp: i64,
     event_id: &str,
 ) -> Result<EventNav> {
-    let row = sqlx::query(sql!(
-        "SELECT
-            COALESCE((SELECT event_count FROM issues WHERE project_id = ?4 AND fingerprint = ?1), 0) AS total,
-            (SELECT event_id FROM events WHERE project_id = ?4 AND fingerprint = ?1
-             AND (timestamp > ?2 OR (timestamp = ?2 AND event_id < ?3))
-             ORDER BY timestamp ASC, event_id DESC LIMIT 1) AS prev_event_id,
-            (SELECT event_id FROM events WHERE project_id = ?4 AND fingerprint = ?1
-             AND (timestamp < ?2 OR (timestamp = ?2 AND event_id > ?3))
-             ORDER BY timestamp DESC, event_id ASC LIMIT 1) AS next_event_id"
-    ))
-    .bind(fingerprint)
-    .bind(timestamp)
-    .bind(event_id)
-    .bind(project_id as i64)
-    .fetch_one(pool)
-    .await?;
+    let row = sqlx::query(crate::db::dyn_sql(ADJACENT_EVENTS_SQL))
+        .bind(fingerprint)
+        .bind(timestamp)
+        .bind(event_id)
+        .bind(project_id as i64)
+        .fetch_one(pool)
+        .await?;
 
     Ok(EventNav {
         prev_event_id: row.get("prev_event_id"),
@@ -170,7 +171,7 @@ pub async fn list_attachments_for_event(
     event_id: &str,
 ) -> Result<Vec<AttachmentInfo>> {
     let rows = sqlx::query(sql!(
-        "SELECT id, filename, content_type, LENGTH(data) FROM attachments WHERE event_id = ?1 ORDER BY filename"
+        "SELECT id, filename, content_type, CAST(LENGTH(data) AS BIGINT) FROM attachments WHERE event_id = ?1 ORDER BY filename"
     ))
     .bind(event_id)
     .fetch_all(pool)
@@ -399,6 +400,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attachments_are_listed_with_their_size() {
+        use crate::queries::test_helpers::*;
+        let pool = open_test_db().await;
+        insert_test_event(&pool, "att-1", 1, 100, None, None, None).await;
+        sqlx::query(sql!(
+            "INSERT INTO attachments (event_id, filename, data) VALUES ('att-1', 'a.txt', ?1)"
+        ))
+        .bind(b"hello".as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let listed = list_attachments_for_event(&pool, "att-1").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].filename.as_str(), listed[0].size), ("a.txt", 5));
+    }
+
+    #[tokio::test]
     async fn user_reports_from_another_project_are_not_listed() {
         let pool = crate::db::open_test_pool().await;
         crate::queries::test_helpers::insert_test_event(
@@ -511,6 +530,36 @@ mod tests {
             back.push(prev);
         }
         assert_eq!(back, ["ev-a", "ev-c", "ev-b", "ev-d"]);
+    }
+
+    #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+    #[tokio::test]
+    async fn adjacent_events_range_the_fingerprint_index() {
+        use crate::queries::test_helpers::*;
+
+        let pool = open_test_db().await;
+        bulk_insert_error_events(&pool, 3000, 1000, "fp-nav").await;
+        sqlx::query("UPDATE events SET timestamp = CAST(SUBSTR(event_id, 6) AS BIGINT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut tx = plan_tx(&pool, &["events", "issues"]).await;
+        let plan = query_plan(&mut *tx, ADJACENT_EVENTS_SQL, |q| {
+            q.bind("fp-nav").bind(1500i64).bind("bulk-1500").bind(1i64)
+        })
+        .await;
+        for bound in ["timestamp\" >= ", "timestamp\" <= "] {
+            assert!(
+                plan.iter()
+                    .any(|d| d.contains("Index Cond") && d.contains(bound)),
+                "{bound}: {plan:#?}"
+            );
+        }
+        assert!(
+            plan.iter().any(|d| d.contains("idx_events_fingerprint")),
+            "{plan:#?}"
+        );
     }
 
     #[test]

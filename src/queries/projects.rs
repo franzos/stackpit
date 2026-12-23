@@ -10,6 +10,7 @@ use crate::db::sql;
 use crate::domain::ProjectStatus;
 
 use super::period::period_to_timestamp;
+use super::retention::{pause, CHUNK_LIMIT, ROW_ID};
 use super::types::{BoundedCount, ProjectKey, ProjectNavCounts, ProjectRepo, ProjectSummary};
 
 /// Per-project nav badge counts cached with a short TTL, shared via `AppState` (not a global) so each app instance and each test keeps its own map.
@@ -901,22 +902,6 @@ pub async fn list_unassigned_projects(pool: &crate::db::DbPool) -> Result<Vec<Un
         .collect())
 }
 
-/// Move a project from its current org into `org_id`. Returns rows affected.
-pub async fn reassign_project(
-    pool: &crate::db::DbPool,
-    project_id: i64,
-    org_id: i64,
-) -> Result<u64> {
-    let result = sqlx::query(sql!(
-        "UPDATE projects SET org_id = ?2 WHERE project_id = ?1"
-    ))
-    .bind(project_id)
-    .bind(org_id)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected())
-}
-
 /// Move a project into `to_org_id`, but only if it is currently in `from_org_id`.
 /// Carries the org-denormalized alert/digest rows along and unlinks notification
 /// integrations. Returns `Ok(false)` when the project wasn't in `from_org_id`
@@ -1009,7 +994,8 @@ pub async fn upsert_organization(
     Ok(row.get::<i64, _>("org_id") as u64)
 }
 
-/// Upsert a project that came in via Sentry API sync.
+/// Upsert a project that came in via Sentry API sync. An existing project moves
+/// to `org_id` only from the system org.
 pub async fn upsert_synced_project(
     pool: &crate::db::DbPool,
     project_id: u64,
@@ -1018,13 +1004,24 @@ pub async fn upsert_synced_project(
 ) -> Result<()> {
     sqlx::query(sql!(
         "INSERT INTO projects (project_id, name, status, source, org_id) VALUES (?1, ?2, 'active', 'synced', ?3)
-         ON CONFLICT(project_id) DO UPDATE SET name = excluded.name, source = 'synced', org_id = excluded.org_id"
+         ON CONFLICT(project_id) DO UPDATE SET name = excluded.name, source = 'synced'"
     ))
     .bind(project_id as i64)
     .bind(name)
     .bind(org_id as i64)
     .execute(pool)
     .await?;
+
+    // Moving a project within the system org would only unlink its integrations.
+    if org_id as i64 != crate::orgs::SYSTEM_ORG_ID {
+        move_project_to_org(
+            pool,
+            project_id as i64,
+            crate::orgs::SYSTEM_ORG_ID,
+            org_id as i64,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -1143,9 +1140,6 @@ pub async fn delete_project_in_tx(
     Ok(())
 }
 
-/// Per-chunk delete cap; keeps each write-lock hold short so ingest can interleave.
-const DELETE_CHUNK_LIMIT: i64 = 5000;
-
 /// Chunk-delete rows matching `where_clause` (binding ?1 = pid), pausing
 /// between chunks so a waiting writer can grab the DB write lock.
 async fn chunked_delete(
@@ -1154,28 +1148,23 @@ async fn chunked_delete(
     where_clause: &'static str,
     pid: i64,
 ) -> Result<()> {
-    #[cfg(feature = "sqlite")]
-    let row_ref = "rowid";
-    #[cfg(not(feature = "sqlite"))]
-    let row_ref = "ctid";
-
     loop {
         let raw = format!(
-            "DELETE FROM {table} WHERE {row_ref} IN (
-                SELECT {row_ref} FROM {table} WHERE {where_clause} LIMIT ?2
+            "DELETE FROM {table} WHERE {ROW_ID} IN (
+                SELECT {ROW_ID} FROM {table} WHERE {where_clause} LIMIT ?2
             )"
         );
         let deleted = sqlx::query(crate::db::dyn_sql(&raw))
             .bind(pid)
-            .bind(DELETE_CHUNK_LIMIT)
+            .bind(CHUNK_LIMIT)
             .execute(pool)
             .await?
             .rows_affected();
 
-        if deleted < DELETE_CHUNK_LIMIT as u64 {
+        if deleted < CHUNK_LIMIT as u64 {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        pause().await;
     }
 }
 
@@ -2356,27 +2345,66 @@ mod tests {
         assert_eq!(info.platform.as_deref(), Some("rust"));
     }
 
-    #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn reassign_project_changes_org_id() {
-        use sqlx::Row;
+    async fn resync_leaves_a_moved_project() {
         let pool = open_test_db().await;
-        set_project_org(&pool, 500, ORG_A).await;
-        sqlx::query("INSERT INTO organizations (org_id, slug, name) VALUES (?1, ?1, ?1)")
-            .bind(ORG_B)
-            .execute(&pool)
+        let sentry_org = upsert_organization(&pool, "sentry-org", None)
+            .await
+            .unwrap();
+        let team = upsert_organization(&pool, "team", None).await.unwrap() as i64;
+        upsert_synced_project(&pool, 501, "svc", sentry_org)
+            .await
+            .unwrap();
+        insert_alerting_rows(&pool, 501, sentry_org as i64).await;
+        assert!(move_project_to_org(&pool, 501, sentry_org as i64, team)
+            .await
+            .unwrap());
+
+        upsert_synced_project(&pool, 501, "svc renamed", sentry_org)
             .await
             .unwrap();
 
-        let affected = reassign_project(&pool, 500, ORG_B).await.unwrap();
-        assert_eq!(affected, 1);
+        assert_eq!(alerting_rows(&pool, 501).await, (team, team, team, 0));
+        let info = get_project_info(&pool, 501).await.unwrap().unwrap();
+        assert_eq!(info.name.as_deref(), Some("svc renamed"));
+    }
 
-        let row = sqlx::query("SELECT org_id FROM projects WHERE project_id = 500")
-            .fetch_one(&pool)
+    #[tokio::test]
+    async fn resync_places_a_system_org_project() {
+        use crate::orgs::SYSTEM_ORG_ID;
+        let pool = open_test_db().await;
+        set_project_org(&pool, 502, SYSTEM_ORG_ID).await;
+        insert_alerting_rows(&pool, 502, SYSTEM_ORG_ID).await;
+        let sentry_org = upsert_organization(&pool, "sentry-org", None)
             .await
             .unwrap();
-        let stored: i64 = row.get(0);
-        assert_eq!(stored, ORG_B);
+
+        upsert_synced_project(&pool, 502, "svc", sentry_org)
+            .await
+            .unwrap();
+
+        let org = sentry_org as i64;
+        assert_eq!(alerting_rows(&pool, 502).await, (org, org, org, 0));
+    }
+
+    #[tokio::test]
+    async fn resync_into_the_default_org_keeps_links() {
+        use crate::orgs::SYSTEM_ORG_ID;
+        let pool = open_test_db().await;
+        let default_org = SYSTEM_ORG_ID as u64;
+        upsert_synced_project(&pool, 503, "svc", default_org)
+            .await
+            .unwrap();
+        insert_alerting_rows(&pool, 503, SYSTEM_ORG_ID).await;
+
+        upsert_synced_project(&pool, 503, "svc", default_org)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            alerting_rows(&pool, 503).await,
+            (SYSTEM_ORG_ID, SYSTEM_ORG_ID, SYSTEM_ORG_ID, 1)
+        );
     }
 
     #[cfg(feature = "sqlite")]
@@ -2703,5 +2731,17 @@ mod tests {
             .get(&42)
             .is_some_and(|e| nav_cache_fresh(e.1.elapsed(), Duration::from_secs(30)));
         assert!(!fresh_hit, "absent project_id must not be a cache hit");
+    }
+
+    #[tokio::test]
+    async fn a_delete_over_one_chunk_pauses() {
+        let pool = open_test_db().await;
+        set_project_org(&pool, 1, ORG_A).await;
+        bulk_insert_error_events(&pool, OVER_ONE_CHUNK, 100, "fp-bulk").await;
+
+        let start = Instant::now();
+        delete_project(&pool, 1).await.unwrap();
+        assert_eq!(count_rows(&pool, "events").await, 0);
+        assert!(start.elapsed() >= Duration::from_millis(100));
     }
 }

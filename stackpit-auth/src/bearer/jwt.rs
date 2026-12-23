@@ -33,7 +33,7 @@ impl BearerGate {
         if unverified_iss != expected_iss {
             tracing::warn!(
                 expected = %expected_iss,
-                got = %unverified_iss,
+                got = ?unverified_iss,
                 "bearer rejected: JWT issuer not configured OIDC issuer",
             );
             return BearerAuthOutcome::InvalidToken;

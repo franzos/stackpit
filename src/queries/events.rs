@@ -31,8 +31,8 @@ impl EventSort {
     fn as_sql_ident(&self) -> &'static str {
         match self {
             Self::ProjectId => "events.project_id DESC, events.timestamp DESC",
-            Self::Level => "events.level ASC, events.timestamp DESC",
-            Self::Platform => "events.platform ASC, events.timestamp DESC",
+            Self::Level => "events.level ASC, events.timestamp DESC, events.event_id",
+            Self::Platform => "events.platform ASC, events.timestamp DESC, events.event_id",
             Self::Timestamp => "events.timestamp DESC",
         }
     }
@@ -41,7 +41,7 @@ impl EventSort {
 /// Append event filter conditions and their binds to an in-progress QueryBuilder.
 /// Caller must have already pushed the base query (e.g. `SELECT ... FROM events`).
 /// If any filters are active, a `WHERE` keyword is emitted first.
-fn push_event_filter_conditions(
+pub(super) fn push_event_filter_conditions(
     qb: &mut sqlx::QueryBuilder<crate::db::Db>,
     filter: &EventFilter,
     org_ids: Option<&[i64]>,
@@ -92,6 +92,11 @@ fn push_event_filter_conditions(
         push_conjunction(qb);
         qb.push("events.item_type = ");
         qb.push_bind(item_type.as_str());
+    }
+    if let Some(ref slug) = filter.monitor_slug {
+        push_conjunction(qb);
+        qb.push("events.monitor_slug = ");
+        qb.push_bind(slug.as_str());
     }
     if let Some(since_ts) = filter.since_ts {
         push_conjunction(qb);
@@ -201,22 +206,8 @@ pub async fn resolve_trace_id(
         return Ok(None);
     }
 
-    // Grouped by trace, not by (trace, project): a distributed trace lives in
-    // several projects at once, and landing on the lowest-numbered one is a
-    // lookup. Only a prefix matching two *traces* is ambiguous.
-    let mut qb: QueryBuilder<crate::db::Db> = QueryBuilder::new(
-        "SELECT events.trace_id, MIN(events.project_id) AS project_id FROM events WHERE ",
-    );
-    super::push_trace_id_predicate(&mut qb, "events.trace_id", trace_id);
-    if let Some(pid) = project_id {
-        qb.push(" AND events.project_id = ");
-        qb.push_bind(pid as i64);
-    }
-    if let Some(ids) = org_ids {
-        qb.push(" AND ");
-        super::push_org_scope_predicate(&mut qb, "events.project_id", ids);
-    }
-    qb.push(" GROUP BY events.trace_id LIMIT 2");
+    let mut qb: QueryBuilder<crate::db::Db> = QueryBuilder::new("");
+    push_trace_lookup(&mut qb, trace_id, project_id, org_ids);
 
     let rows = qb.build().fetch_all(pool).await?;
     let [row] = rows.as_slice() else {
@@ -226,6 +217,28 @@ pub async fn resolve_trace_id(
         return Ok(None);
     };
     Ok(Some((row.get_u64("project_id"), resolved)))
+}
+
+/// Grouped by trace, not by (trace, project): a distributed trace lives in
+/// several projects at once, and landing on the lowest-numbered one is a
+/// lookup. Only a prefix matching two *traces* is ambiguous.
+fn push_trace_lookup(
+    qb: &mut sqlx::QueryBuilder<crate::db::Db>,
+    trace_id: &str,
+    project_id: Option<u64>,
+    org_ids: Option<&[i64]>,
+) {
+    qb.push("SELECT events.trace_id, MIN(events.project_id) AS project_id FROM events WHERE ");
+    super::push_trace_id_predicate(qb, "events.trace_id", trace_id);
+    if let Some(pid) = project_id {
+        qb.push(" AND events.project_id = ");
+        qb.push_bind(pid as i64);
+    }
+    if let Some(ids) = org_ids {
+        qb.push(" AND ");
+        super::push_org_scope_predicate(qb, "events.project_id", ids);
+    }
+    qb.push(" GROUP BY events.trace_id LIMIT 2");
 }
 
 const PROJECT_EVENTS_SQL: &str = "SELECT event_id, item_type, project_id, fingerprint, timestamp, level, title, platform, release, environment, trace_id \
@@ -295,6 +308,14 @@ pub async fn list_events_for_issue(
     Ok(PagedResult::from_page(items, total, page))
 }
 
+/// Binds `?1` window start, `?2` project id, `?3` fingerprint.
+pub(super) const ISSUE_HISTOGRAM_SQL: &str =
+    "SELECT CAST((timestamp - ?1) / 86400 AS BIGINT) AS bucket, COUNT(*) \
+     FROM events \
+     WHERE project_id = ?2 AND fingerprint = ?3 AND timestamp >= ?1 \
+     GROUP BY bucket \
+     ORDER BY bucket";
+
 /// Bucket event counts by day for an issue's histogram.
 /// Returns (date_label, count) pairs in chronological order.
 pub async fn event_histogram(
@@ -304,21 +325,15 @@ pub async fn event_histogram(
     days: u32,
 ) -> Result<Vec<(String, f32)>> {
     let now = chrono::Utc::now();
-    let start = now - chrono::Duration::days(days as i64);
+    let start = histogram_start(now, 86_400, days as usize);
     let start_ts = start.timestamp();
 
-    let rows = sqlx::query(sql!(
-        "SELECT CAST((timestamp - ?1) / 86400 AS BIGINT) AS bucket, COUNT(*)
-         FROM events
-         WHERE project_id = ?2 AND fingerprint = ?3 AND timestamp >= ?1
-         GROUP BY bucket
-         ORDER BY bucket"
-    ))
-    .bind(start_ts)
-    .bind(project_id as i64)
-    .bind(fingerprint)
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query(crate::db::dyn_sql(ISSUE_HISTOGRAM_SQL))
+        .bind(start_ts)
+        .bind(project_id as i64)
+        .bind(fingerprint)
+        .fetch_all(pool)
+        .await?;
 
     let mut counts = std::collections::HashMap::new();
     for row in &rows {
@@ -1870,5 +1885,64 @@ mod tests {
             );
             assert!(!sorts(&plan), "{plan:#?}");
         }
+    }
+
+    #[tokio::test]
+    async fn trace_prefix_seeks_the_trace_index() {
+        let pool = open_test_db().await;
+        sqlx::query(sql!(
+            "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < 3000)
+             INSERT INTO events (event_id, item_type, project_id, public_key, timestamp, received_at, trace_id)
+             SELECT 'tp-' || x, 'event', 1 + x % 30, 'testkey', 1000 + x, 1000 + x,
+                    (10000000 + x) || 'aaaaaaaaaaaaaaaaaaaaaaaa'
+             FROM seq"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for project_id in [None, Some(5)] {
+            let mut tx = plan_tx(&pool, &["events"]).await;
+            let plan = builder_plan(&mut *tx, |qb| {
+                push_trace_lookup(qb, "10000123", project_id, None);
+            })
+            .await;
+
+            #[cfg(feature = "sqlite")]
+            assert!(
+                plan.iter()
+                    .any(|d| d.starts_with("SEARCH") && d.contains("trace_id>")),
+                "{project_id:?}: {plan:#?}"
+            );
+            #[cfg(not(feature = "sqlite"))]
+            {
+                assert!(
+                    plan.iter()
+                        .any(|d| d.contains("Index Cond") && d.contains("trace_id >=")),
+                    "{project_id:?}: {plan:#?}"
+                );
+                assert!(
+                    plan.iter()
+                        .any(|d| d.contains("idx_events_trace")
+                            && !d.contains("idx_events_trace_list")),
+                    "{project_id:?}: {plan:#?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_histogram_labels_today() {
+        let pool = open_test_db().await;
+        let now = chrono::Utc::now();
+        insert_test_event(&pool, "h1", 1, now.timestamp(), Some("fp-h"), None, None).await;
+
+        let buckets = event_histogram(&pool, 1, "fp-h", 30).await.unwrap();
+        assert_eq!(buckets.len(), 30);
+        let today = now.format("%b %d").to_string();
+        assert!(
+            buckets.contains(&(today.clone(), 1.0)),
+            "{today}: {buckets:?}"
+        );
     }
 }

@@ -136,7 +136,7 @@ impl<T> PagedResult<T> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct EventFilter {
     pub level: Option<String>,
     pub project_id: Option<u64>,
@@ -145,8 +145,21 @@ pub struct EventFilter {
     pub item_type: Option<String>,
     /// Full trace id, or a prefix of one. Matched against `events.trace_id`.
     pub trace_id: Option<String>,
+    pub monitor_slug: Option<String>,
     /// Lower bound on `timestamp`; `None` means all time.
     pub since_ts: Option<i64>,
+}
+
+impl EventFilter {
+    /// A time window alone does not count as a filter: `since_ts` of 0 selects every row.
+    pub fn is_unfiltered(&self) -> bool {
+        self.level.is_none()
+            && self.project_id.is_none()
+            && self.query.is_none()
+            && self.item_type.is_none()
+            && self.trace_id.is_none()
+            && self.monitor_slug.is_none()
+    }
 }
 
 #[derive(Debug, Default)]

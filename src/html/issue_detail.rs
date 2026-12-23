@@ -660,6 +660,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tag_and_attachment_links_encode_their_names() {
+        let chrome = PageChrome::new("csrf".into(), langid!("en"), "/web/projects/".into());
+        let mut tmpl = page(chrome, Vec::new());
+        tmpl.event = Some(an_event());
+        tmpl.summary_tags = vec![crate::domain::SummaryTag {
+            label: "a&b".into(),
+            value: "1".into(),
+        }];
+        tmpl.tag_facets = vec![queries::types::TagFacet {
+            key: "c#d+e".into(),
+            top_values: vec![queries::types::TagFacetValue {
+                value: "2".into(),
+                count: 1,
+            }],
+            total_count: 1,
+        }];
+        tmpl.attachments = vec![queries::types::AttachmentInfo {
+            id: 1,
+            filename: "logs/a #1?.txt".into(),
+            content_type: None,
+            size: 5,
+        }];
+        let html = tmpl.render().expect("issue detail renders");
+        for href in [
+            "/web/projects/7/?tag=a%26b%3D1",
+            "/web/projects/7/?tag=c%23d%2Be%3D2",
+            "/web/projects/7/events/e1/attachments/logs%2Fa%20%231%3F.txt",
+        ] {
+            assert!(html.contains(&format!("href=\"{href}\"")), "{href}");
+        }
+    }
+
     fn crumbs(n: usize) -> Vec<crate::domain::Breadcrumb> {
         (0..n)
             .map(|i| crate::domain::Breadcrumb {

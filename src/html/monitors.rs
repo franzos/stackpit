@@ -101,6 +101,52 @@ mod i18n_tests {
         }
     }
 
+    #[test]
+    fn monitor_links_encode_the_slug() {
+        let slug = "backup/db #1?";
+        let base = "/web/projects/1/monitors/backup%2Fdb%20%231%3F/";
+
+        let mut list = empty_list(langid!("en"));
+        list.monitors.push(MonitorSummary {
+            monitor_slug: slug.into(),
+            last_status: "ok".into(),
+            last_checkin: 1_700_000_000,
+            checkin_count: 1,
+        });
+        let html = list.render().unwrap();
+        assert!(html.contains(&format!("href=\"{base}\"")), "{html}");
+
+        let detail = MonitorDetailTemplate {
+            project_id: 1,
+            slug: slug.into(),
+            checkins: PagedResult {
+                items: vec![queries::EventSummary {
+                    event_id: "e1".into(),
+                    item_type: crate::ingest::models::ItemType::CheckIn,
+                    project_id: 1,
+                    project_name: None,
+                    fingerprint: None,
+                    timestamp: 1_700_000_000,
+                    level: None,
+                    title: None,
+                    platform: None,
+                    release: None,
+                    environment: None,
+                    trace_id: None,
+                }],
+                total: 3,
+                offset: 1,
+                limit: 1,
+                total_capped: false,
+            },
+            nav: ProjectNavCounts::default(),
+            chrome: PageChrome::new(String::new(), langid!("en"), "/web/projects/".into()),
+        };
+        let html = detail.render().unwrap();
+        assert_eq!(html.matches(&format!("action=\"{base}bulk\"")).count(), 2);
+        assert_eq!(html.matches(&format!("href=\"{base}?offset=")).count(), 2);
+    }
+
     // Empty renders skip the count-bearing paths, so exercise the cluster plurals directly.
     #[test]
     fn cluster_counted_keys_resolve() {

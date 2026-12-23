@@ -41,7 +41,7 @@
               <tr>
                 <td>
                   <a class="text-mono"
-                     href="/web/projects/{{ project_id }}/monitors/{{ mon.monitor_slug }}/"><bdi>{{ mon.monitor_slug }}</bdi></a>
+                     href="/web/projects/{{ project_id }}/monitors/{{ mon.monitor_slug|urlencode_strict }}/"><bdi>{{ mon.monitor_slug }}</bdi></a>
                 </td>
                 <td>
                   <span class="badge badge-monitor-{{ mon.last_status }}">{{ mon.last_status }}</span>

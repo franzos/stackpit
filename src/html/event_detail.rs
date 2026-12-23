@@ -219,4 +219,58 @@ mod tests {
             StatusCode::NOT_FOUND
         );
     }
+
+    #[test]
+    fn attachment_link_encodes_the_filename() {
+        let html = EventDetailTemplate {
+            event: queries::EventDetail {
+                event_id: "e1".into(),
+                item_type: crate::ingest::models::ItemType::Event,
+                project_id: 7,
+                fingerprint: None,
+                timestamp: 1_700_000_000,
+                level: None,
+                title: None,
+                platform: None,
+                release: None,
+                environment: None,
+                server_name: None,
+                transaction_name: None,
+                sdk_name: None,
+                sdk_version: None,
+                received_at: 1_700_000_000,
+                payload: serde_json::json!({}),
+            },
+            nav: Default::default(),
+            summary_tags: Vec::new(),
+            exceptions: Vec::new(),
+            breadcrumbs: Vec::new(),
+            tags: Vec::new(),
+            contexts: Vec::new(),
+            request: None,
+            user: Default::default(),
+            event_nav: Default::default(),
+            attachments: vec![AttachmentInfo {
+                id: 1,
+                filename: "logs/a #1?.txt".into(),
+                content_type: None,
+                size: 5,
+            }],
+            user_reports: Vec::new(),
+            own_feedback: None,
+            measurements: Vec::new(),
+            raw_json: "{}".into(),
+            chrome: PageChrome::new(
+                String::new(),
+                crate::locale::default_locale(),
+                "/web/projects/".into(),
+            ),
+        }
+        .render()
+        .unwrap();
+        assert!(
+            html.contains("/events/e1/attachments/logs%2Fa%20%231%3F.txt\""),
+            "{html}"
+        );
+    }
 }

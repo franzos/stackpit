@@ -99,7 +99,7 @@ pub fn render_rejection(gate: &BearerGate, outcome: BearerAuthOutcome) -> Option
             Some("invalid_token"),
             BearerErrorBody {
                 error: "invalid_token",
-                error_description: "Authorization header required",
+                error_description: "The access token is invalid or expired",
                 scope,
                 resource_metadata: gate.resource_metadata_url(),
             },
@@ -347,6 +347,10 @@ mod tests {
         );
         let json = body_json(resp).await;
         assert_eq!(json["error"], "invalid_token");
+        assert_eq!(
+            json["error_description"],
+            "The access token is invalid or expired"
+        );
         assert_eq!(json["scope"], TEST_CHALLENGE_SCOPE);
         assert_eq!(
             json["resource_metadata"],

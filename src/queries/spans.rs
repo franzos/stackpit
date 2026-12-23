@@ -150,7 +150,7 @@ pub async fn aggregate_spans(
     since_ts: Option<i64>,
 ) -> Result<SpanAggregation> {
     let rows = sqlx::query(sql!(
-        "SELECT op, description, duration_ms
+        "SELECT substr(op, 1, 512) AS op, substr(description, 1, 512) AS description, duration_ms
          FROM spans
          WHERE project_id = ?1 AND timestamp >= ?2 AND duration_ms IS NOT NULL
          ORDER BY timestamp DESC
@@ -748,6 +748,29 @@ const ROOT_SPANS_SQL: &str =
 /// Root op per trace; a transaction without an op stores `''`.
 const TRACE_OP_SQL: &str = "SELECT trace_id, trace_op FROM events WHERE item_type = 'transaction' AND trace_op <> '' AND trace_id IN (";
 
+/// The total for a page past the end, which carries no row to read it from.
+/// Same recency window as the listing.
+async fn count_recent_traces(
+    pool: &crate::db::DbPool,
+    project_id: u64,
+    since: i64,
+    scan_limit: i64,
+) -> Result<i64> {
+    let total = sqlx::query_scalar(sql!(
+        "SELECT COUNT(DISTINCT trace_id) FROM (
+            SELECT trace_id FROM spans
+            WHERE project_id = ?1 AND timestamp >= ?2 AND trace_id IS NOT NULL
+            ORDER BY timestamp DESC
+            LIMIT ?3) recent"
+    ))
+    .bind(project_id as i64)
+    .bind(since)
+    .bind(scan_limit)
+    .fetch_one(pool)
+    .await?;
+    Ok(total)
+}
+
 pub async fn list_traces(
     pool: &crate::db::DbPool,
     project_id: u64,
@@ -765,34 +788,20 @@ async fn list_traces_with_scan_limit(
     scan_limit: i64,
 ) -> Result<PagedResult<TraceSummary>> {
     let since = since_bound(since_ts);
-    // Count over the same recency window as the listing so pagination stays consistent with what the bounded scan can return.
-    let count_row = sqlx::query(sql!(
-        "SELECT COUNT(DISTINCT trace_id) FROM (
-            SELECT trace_id FROM spans
-            WHERE project_id = ?1 AND timestamp >= ?2 AND trace_id IS NOT NULL
-            ORDER BY timestamp DESC
-            LIMIT ?3) recent"
-    ))
-    .bind(project_id as i64)
-    .bind(since)
-    .bind(scan_limit)
-    .fetch_one(pool)
-    .await?;
-    let total = count_row.get::<i64, _>(0);
-
     let rows = sqlx::query(sql!(
         "SELECT trace_id,
                 COUNT(*) AS span_count,
                 MIN(timestamp) AS first_timestamp,
                 MAX(timestamp) AS last_timestamp,
-                MAX(start_ms + COALESCE(duration_ms, 0)) - MIN(start_ms) AS span_extent_ms
+                MAX(start_ms + COALESCE(duration_ms, 0)) - MIN(start_ms) AS span_extent_ms,
+                COUNT(*) OVER () AS total
          FROM (SELECT trace_id, timestamp, start_ms, duration_ms
                FROM spans
                WHERE project_id = ?1 AND timestamp >= ?2 AND trace_id IS NOT NULL
                ORDER BY timestamp DESC
                LIMIT ?3) recent
          GROUP BY trace_id
-         ORDER BY last_timestamp DESC
+         ORDER BY last_timestamp DESC, trace_id DESC
          LIMIT ?4 OFFSET ?5"
     ))
     .bind(project_id as i64)
@@ -803,10 +812,18 @@ async fn list_traces_with_scan_limit(
     .fetch_all(pool)
     .await?;
 
+    let total = match rows.first() {
+        Some(row) => row.get::<i64, _>("total"),
+        None if page.offset > 0 => count_recent_traces(pool, project_id, since, scan_limit).await?,
+        None => 0,
+    };
+
     let mut items: Vec<TraceSummary> = Vec::with_capacity(rows.len());
     for row in &rows {
         let span_extent_ms = row
-            .get::<Option<i64>, _>("span_extent_ms")
+            .try_get::<Option<i64>, _>("span_extent_ms")
+            .ok()
+            .flatten()
             .unwrap_or(0)
             .max(0);
         items.push(TraceSummary {
@@ -1630,6 +1647,25 @@ mod tests {
         assert_eq!(t.root_op.as_deref(), Some("http.server"));
     }
 
+    #[tokio::test]
+    async fn list_traces_past_the_end_keeps_its_total() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        for (span, trace) in [("a", "t1"), ("b", "t2"), ("c", "t3"), ("d", "t3")] {
+            insert_span(&pool, span, trace, None, 1, 100, 0, 10, None, None).await;
+        }
+
+        for (offset, len) in [(0, 2), (2, 1), (10, 0)] {
+            let page = Page { offset, limit: 2 };
+            let got = list_traces(&pool, 1, &page, None).await.unwrap();
+            assert_eq!((got.items.len(), got.total), (len, 3), "offset {offset}");
+        }
+        let page = Page {
+            offset: 0,
+            limit: 2,
+        };
+        assert_eq!(list_traces(&pool, 2, &page, None).await.unwrap().total, 0);
+    }
+
     // The trace listing (count + GROUP BY) must only scan the newest
     // `scan_limit` spans, so older traces fall out of both the page and the total.
     #[tokio::test]
@@ -1842,6 +1878,82 @@ mod tests {
         assert_eq!(b.op.as_deref(), Some("http.client"));
         assert_eq!(b.count, 1);
         assert_eq!(b.p95_ms, 5);
+    }
+
+    #[tokio::test]
+    async fn span_aggregate_reads_a_prefix() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        insert_txn(&pool, "tx1", 1, "t1", 100, "/t", 10, "http.server").await;
+        let prefix = "é".repeat(512);
+        for (id, tail) in [("a1", "x"), ("a2", "y")] {
+            let text = format!("{prefix}{tail}");
+            insert_span(
+                &pool,
+                id,
+                "t1",
+                None,
+                1,
+                100,
+                0,
+                10,
+                Some(&text),
+                Some(&text),
+            )
+            .await;
+        }
+
+        let aggregate = aggregate_spans(&pool, 1, None).await.unwrap();
+        let breakdown = crate::queries::transactions::transaction_span_breakdown(&pool, 1, "/t", 0)
+            .await
+            .unwrap();
+        for agg in [aggregate, breakdown] {
+            assert_eq!(agg.groups.len(), 1);
+            assert_eq!(agg.groups[0].count, 2);
+            assert_eq!(agg.groups[0].op.as_deref(), Some(prefix.as_str()));
+            assert_eq!(agg.groups[0].description.as_deref(), Some(prefix.as_str()));
+        }
+    }
+
+    // Postgres raises "bigint out of range" in the query itself.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn stored_overflowing_extent_does_not_break_the_trace_lists() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        insert_span(
+            &pool,
+            "a1",
+            "t1",
+            None,
+            1,
+            100,
+            i64::MAX,
+            10,
+            Some("db"),
+            None,
+        )
+        .await;
+        insert_txn(&pool, "tx1", 1, "t1", 100, "/t", 10, "http.server").await;
+        sqlx::query(sql!("UPDATE events SET start_ms = ?1"))
+            .bind(i64::MAX)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let page = Page::new(None, None);
+        let traces = list_traces(&pool, 1, &page, None).await.unwrap();
+        assert_eq!(traces.items.len(), 1);
+
+        let org_traces = crate::queries::traces::list_org_traces(
+            &pool,
+            &TraceScope::All,
+            &crate::queries::traces::TraceListFilter::default(),
+            &page,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(org_traces.items.len(), 1);
+        assert_eq!(org_traces.items[0].extent_ms, None);
     }
 
     #[tokio::test]

@@ -1322,7 +1322,8 @@ mod payload_split_tests {
     }
 
     /// Seeds a database at 033: two transactions, an error with an attachment, a
-    /// replay with metadata, a client report, and spans whose sequence sits above MAX(id).
+    /// replay with metadata, a client report, two issues without a level, and spans whose
+    /// sequence sits above MAX(id).
     async fn seed_at_033(pool: &DbPool) {
         sqlx::query("INSERT INTO projects (project_id, source) VALUES (1, 'manual')")
             .execute(pool)
@@ -1406,9 +1407,17 @@ mod payload_split_tests {
         .execute(pool)
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO issues (fingerprint, project_id, first_seen, last_seen, event_count, status, item_type) VALUES
+                 ('fp', 1, 1700000000, 1700000000, 2, 'unresolved', 'event'),
+                 ('fp-txn', 1, 1700000000, 1700000000, 1, 'unresolved', 'transaction')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
-    /// Assertions shared by both backends on a database `stackpit migrate` took past 036.
+    /// Assertions shared by both backends on a database `stackpit migrate` took to the last migration.
     async fn assert_migrated(pool: &DbPool) {
         for (table, expected) in [
             ("events", 5),
@@ -1504,6 +1513,30 @@ mod payload_split_tests {
                 t("environment", "prod", 1),
                 t("release", "1.0", 2),
             ]
+        );
+
+        let levels: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT fingerprint, level FROM issues ORDER BY fingerprint")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            levels,
+            vec![("fp".to_string(), s("error")), ("fp-txn".to_string(), None),]
+        );
+
+        #[cfg(feature = "sqlite")]
+        const INDEX_SQL: &str =
+            "SELECT sql FROM sqlite_master WHERE name = 'idx_events_fingerprint'";
+        #[cfg(not(feature = "sqlite"))]
+        const INDEX_SQL: &str =
+            "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_events_fingerprint'";
+        let index: String = sqlx::query_scalar(INDEX_SQL).fetch_one(pool).await.unwrap();
+        let index = index.replace(['"', '(', ')'], "");
+        assert!(
+            index
+                .ends_with("project_id, fingerprint, timestamp DESC WHERE fingerprint IS NOT NULL"),
+            "{index}"
         );
     }
 

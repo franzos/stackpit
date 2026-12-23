@@ -5,6 +5,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::db::DbPool;
 use crate::ingest::sourcemap;
 use crate::server::AppState;
 
@@ -129,7 +130,6 @@ pub async fn assemble(
     Json(body): Json<AssembleRequest>,
 ) -> Result<impl IntoResponse, super::ApiError> {
     let key_project_id = super::validate_api_key(&state.pool, &headers, "sourcemap").await?;
-    let pool = &state.sourcemap_pool;
 
     let project_id = match resolve_project_id(&body.projects) {
         0 => key_project_id,
@@ -158,26 +158,53 @@ pub async fn assemble(
         }
     }
 
-    // Return missing chunks so sentry-cli uploads them before retrying assemble.
-    let missing = sourcemap::find_missing_chunks(pool, &body.chunks, project_id)
+    if let Some(answer) = missing_chunks(&state.sourcemap_pool, &body.chunks, project_id).await? {
+        return Ok(answer);
+    }
+
+    // An assembled bundle can take about 1 GiB; the task owns the permit so a cancelled request can't free it early.
+    let permit = ASSEMBLE
+        .acquire()
+        .await
+        .map_err(super::ApiError::internal)?;
+    let pool = state.sourcemap_pool.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        store_bundle(&pool, body, project_id).await
+    })
+    .await
+    .map_err(super::ApiError::internal)?
+}
+
+/// Answers with the missing chunks so sentry-cli uploads them before retrying assemble.
+async fn missing_chunks(
+    pool: &DbPool,
+    chunks: &[String],
+    project_id: u64,
+) -> Result<Option<Json<serde_json::Value>>, super::ApiError> {
+    let missing = sourcemap::find_missing_chunks(pool, chunks, project_id)
         .await
         .map_err(|e| {
             tracing::error!("check missing chunks: {e}");
             super::ApiError::internal(e)
         })?;
-
-    if !missing.is_empty() {
-        return Ok(Json(json!({
+    Ok((!missing.is_empty()).then(|| {
+        Json(json!({
             "state": "not_found",
             "missingChunks": missing,
-        })));
-    }
+        }))
+    }))
+}
 
-    // An assembled bundle can take about 1 GiB; the permit lives until the handler returns.
-    let _permit = ASSEMBLE
-        .acquire()
-        .await
-        .map_err(super::ApiError::internal)?;
+async fn store_bundle(
+    pool: &DbPool,
+    body: AssembleRequest,
+    project_id: u64,
+) -> Result<Json<serde_json::Value>, super::ApiError> {
+    // Again under the permit: another assemble of the same bundle deletes its chunks.
+    if let Some(answer) = missing_chunks(pool, &body.chunks, project_id).await? {
+        return Ok(answer);
+    }
 
     let zip_data = sourcemap::assemble_chunks(pool, &body.chunks, project_id)
         .await
@@ -242,7 +269,6 @@ mod tests {
     use axum::http::HeaderValue;
 
     use super::*;
-    use crate::db::DbPool;
 
     const TOKEN: &str = "sk_test_sourcemap_token";
 
@@ -266,7 +292,11 @@ mod tests {
         zip.finish().unwrap().into_inner()
     }
 
-    async fn setup() -> (AppState, String) {
+    // `ASSEMBLE` is shared by the whole test binary.
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn setup() -> (AppState, String, tokio::sync::MutexGuard<'static, ()>) {
+        let serial = SERIAL.lock().await;
         let pool = crate::db::open_test_pool().await;
         sqlx::query("INSERT INTO projects (project_id, source) VALUES (1, 'manual')")
             .execute(&pool)
@@ -282,7 +312,7 @@ mod tests {
             .await
             .unwrap();
         let (state, _channels) = AppState::for_test(pool);
-        (state, checksum)
+        (state, checksum, serial)
     }
 
     async fn call_assemble(state: &AppState, checksum: &str) -> axum::response::Response {
@@ -316,7 +346,7 @@ mod tests {
 
     #[tokio::test]
     async fn assemble_stores_sourcemaps_and_deletes_chunks() {
-        let (state, checksum) = setup().await;
+        let (state, checksum, _serial) = setup().await;
         let resp = call_assemble(&state, &checksum).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
@@ -331,7 +361,7 @@ mod tests {
 
     #[tokio::test]
     async fn assemble_keeps_chunks_when_a_store_fails() {
-        let (state, checksum) = setup().await;
+        let (state, checksum, _serial) = setup().await;
         sqlx::query("DROP TABLE sourcemaps")
             .execute(&state.pool)
             .await
@@ -353,7 +383,7 @@ mod tests {
 
     #[tokio::test]
     async fn assemble_checksum_mismatch_is_400() {
-        let (state, checksum) = setup().await;
+        let (state, checksum, _serial) = setup().await;
         let wrong = "0".repeat(40);
         let resp = call_assemble_with(&state, &wrong, &checksum).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -369,7 +399,7 @@ mod tests {
 
     #[tokio::test]
     async fn assemble_non_zip_bundle_is_400() {
-        let (state, _) = setup().await;
+        let (state, _, _serial) = setup().await;
         let data = b"not a zip archive";
         let checksum = sourcemap::sha1_hex(data);
         sourcemap::store_chunk(&state.sourcemap_pool, &checksum, data, 1)
@@ -385,7 +415,7 @@ mod tests {
 
     #[tokio::test]
     async fn second_assemble_waits_for_the_first() {
-        let (state, checksum) = setup().await;
+        let (state, checksum, _serial) = setup().await;
         let permit = ASSEMBLE.acquire().await.unwrap();
         let mut call = std::pin::pin!(call_assemble(&state, &checksum));
         let waited =
@@ -396,8 +426,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn aborted_assemble_finishes_and_keeps_its_permit() {
+        const SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
+        let (state, checksum, _serial) = setup().await;
+        let permit = ASSEMBLE.acquire().await.unwrap();
+        let call = tokio::spawn({
+            let state = state.clone();
+            async move { call_assemble(&state, &checksum).await }
+        });
+        tokio::time::sleep(SETTLE).await;
+        let conn = state.sourcemap_pool.acquire().await.unwrap();
+        drop(permit);
+        tokio::time::sleep(SETTLE).await;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(
+            ASSEMBLE.try_acquire().is_err(),
+            "the aborted assemble gave its permit back"
+        );
+
+        drop(conn);
+        let _finished = ASSEMBLE.acquire().await.unwrap();
+        assert_eq!(
+            count(&state.pool, "SELECT COUNT(*) FROM sourcemaps").await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_chunks_are_answered_without_waiting() {
+        let (state, _, _serial) = setup().await;
+        let _permit = ASSEMBLE.acquire().await.unwrap();
+        let unknown = "0".repeat(40);
+        let resp = call_assemble(&state, &unknown).await;
+        assert_eq!(body_json(resp).await["state"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn assemble_queued_behind_the_same_bundle_asks_for_the_chunks() {
+        let (state, checksum, _serial) = setup().await;
+        let permit = ASSEMBLE.acquire().await.unwrap();
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(permit);
+        };
+        let (first, second, ()) = tokio::join!(
+            call_assemble(&state, &checksum),
+            call_assemble(&state, &checksum),
+            release
+        );
+        assert_eq!(body_json(first).await["state"], "ok");
+        assert_eq!(second.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(second).await,
+            json!({ "state": "not_found", "missingChunks": [checksum] })
+        );
+    }
+
+    #[tokio::test]
     async fn stored_sourcemap_round_trips_through_decode() {
-        let (state, checksum) = setup().await;
+        let (state, checksum, _serial) = setup().await;
         let resp = call_assemble(&state, &checksum).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM sourcemaps")

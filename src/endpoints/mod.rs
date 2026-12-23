@@ -12,7 +12,9 @@ pub use responses::{
 };
 
 use crate::server::AppState;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::header::CONTENT_ENCODING;
+use axum::middleware::map_request;
 use axum::routing::post;
 use axum::Router;
 use tower_http::decompression::RequestDecompressionLayer;
@@ -51,6 +53,19 @@ where
         .layer(RequestBodyLimitLayer::new(max_body_size))
         .layer(RequestDecompressionLayer::new())
         .layer(RequestBodyLimitLayer::new(compressed_body_limit))
+        .layer(map_request(drop_noop_content_encoding))
+}
+
+/// SDKs send `Content-Encoding` empty or as `utf-8` on plain bodies, which the decompression layer would answer with a 415.
+async fn drop_noop_content_encoding(mut request: Request) -> Request {
+    let headers = request.headers_mut();
+    if headers.get(CONTENT_ENCODING).is_some_and(|value| {
+        let value = value.as_bytes().trim_ascii();
+        value.is_empty() || value.eq_ignore_ascii_case(b"utf-8")
+    }) {
+        headers.remove(CONTENT_ENCODING);
+    }
+    request
 }
 
 #[cfg(test)]
@@ -58,7 +73,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::extract::Multipart;
-    use axum::http::{Request, StatusCode};
+    use axum::http::{HeaderValue, Request, StatusCode};
     use tower::ServiceExt;
 
     fn limited_app(max_body_size: usize) -> Router {
@@ -146,7 +161,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::ingest::failure_limiter::{new_failure_limiter, SharedFailureLimiter};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     const VALID_KEY: &str = "0123456789abcdef0123456789abcdef";
@@ -186,7 +202,8 @@ mod tests {
         let (state, _chans) = AppState::for_test(pool);
         let app = ingest_app(state);
 
-        for path in ["/api/1/envelope", "/api/1/store", "/api/1/security"] {
+        let refused_key = format!("/api/1/envelope?sentry_key={}", "k".repeat(300));
+        for path in [refused_key.as_str(), "/api/1/store", "/api/1/security"] {
             let (req, polled) = streamed_request(path, 1, 16);
             let status = app.clone().oneshot(req).await.unwrap().status();
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
@@ -230,6 +247,270 @@ mod tests {
                 streamed_request(&format!("{path}?sentry_key={VALID_KEY}"), 4, 1024);
             let status = app.clone().oneshot(req).await.unwrap().status();
             assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+    }
+
+    const EVENT_ID: &str = "00000000000000000000000000000001";
+
+    fn envelope_body(header: &str) -> String {
+        format!("{header}\n{{\"type\":\"event\"}}\n{{\"event_id\":\"{EVENT_ID}\"}}\n")
+    }
+
+    fn ingest_request(uri: &str, body: impl Into<Body>) -> Request<Body> {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(body.into())
+            .unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(addr));
+        req
+    }
+
+    /// One body frame per item; polling past the last one panics.
+    fn frames_then_panic(frames: Vec<Vec<u8>>, polled: Arc<AtomicUsize>) -> Body {
+        let mut frames = frames.into_iter();
+        Body::from_stream(futures::stream::poll_fn(move |_| {
+            let frame = frames.next().expect("body polled past the allowed frames");
+            polled.fetch_add(1, Ordering::SeqCst);
+            std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(frame)))
+        }))
+    }
+
+    async fn body_text(resp: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// Starts two failures short of the budget, so exactly one more is told apart from none or two.
+    fn nearly_spent_limiter() -> SharedFailureLimiter {
+        let limiter = new_failure_limiter();
+        for _ in 0..98 {
+            limiter.record_failure("127.0.0.1");
+        }
+        limiter
+    }
+
+    fn assert_one_failure_recorded(limiter: &SharedFailureLimiter, case: &str) {
+        assert!(
+            !limiter.is_over_budget("127.0.0.1"),
+            "{case}: more than one"
+        );
+        limiter.record_failure("127.0.0.1");
+        assert!(limiter.is_over_budget("127.0.0.1"), "{case}: none");
+    }
+
+    #[tokio::test]
+    async fn empty_and_utf8_content_encoding_are_accepted() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (state, _chans) = AppState::for_test(pool);
+        let app = ingest_app(state);
+
+        for (encoding, expected) in [
+            ("", StatusCode::OK),
+            (" ", StatusCode::OK),
+            ("utf-8", StatusCode::OK),
+            ("UTF-8", StatusCode::OK),
+            ("compress", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        ] {
+            let uri = format!("/api/1/envelope?sentry_key={VALID_KEY}");
+            let mut req = ingest_request(&uri, envelope_body("{}"));
+            req.headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static(encoding));
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            assert_eq!(status, expected, "{encoding:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn brotli_and_deflate_bodies_are_accepted() {
+        let compressor = Router::new()
+            .route("/", axum::routing::get(|| async { envelope_body("{}") }))
+            .layer(tower_http::compression::CompressionLayer::new());
+        let resp = compressor
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("accept-encoding", "br")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.headers()[CONTENT_ENCODING], "br");
+        let brotli = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+
+        // zlib-wrapped `envelope_body("{}")`
+        let deflate: &[u8] = b"\
+            \x78\xda\xab\xae\xe5\xaa\x56\x2a\xa9\x2c\x48\x55\xb2\x52\x4a\x2d\x4b\xcd\
+            \x2b\x51\x02\x09\x80\x59\xf1\x99\x29\x40\x41\x03\xfc\xc0\x10\xa8\x1e\x00\
+            \xbb\x95\x11\xbe\
+            ";
+
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (state, _chans) = AppState::for_test(pool);
+        let app = ingest_app(state);
+        for (encoding, body) in [("br", brotli.to_vec()), ("deflate", deflate.to_vec())] {
+            let uri = format!("/api/1/envelope?sentry_key={VALID_KEY}");
+            let mut req = ingest_request(&uri, body);
+            req.headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static(encoding));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{encoding}");
+            assert!(body_text(resp).await.contains(EVENT_ID), "{encoding}");
+        }
+    }
+
+    #[tokio::test]
+    async fn envelope_key_is_read_from_the_header_dsn() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (state, _chans) = AppState::for_test(pool);
+        let app = ingest_app(state.clone());
+
+        let body = envelope_body(&format!(r#"{{"dsn":"https://{VALID_KEY}@host/99"}}"#));
+        let frames: Vec<_> = body
+            .as_bytes()
+            .chunks(10)
+            .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()))
+            .collect();
+        let body = Body::from_stream(futures::stream::iter(frames));
+        let resp = app
+            .oneshot(ingest_request("/api/1/envelope", body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_text(resp).await.contains(EVENT_ID));
+        assert_eq!(state.auth_cache.get(VALID_KEY).unwrap().project_id, 1);
+    }
+
+    #[tokio::test]
+    async fn header_dsn_with_escaped_slashes_is_read() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (state, _chans) = AppState::for_test(pool);
+        let app = ingest_app(state);
+
+        let body = envelope_body(&format!(r#"{{"dsn":"https:\/\/{VALID_KEY}@host\/1"}}"#));
+        let resp = app
+            .oneshot(ingest_request("/api/1/envelope", body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn oversize_body_with_a_header_dsn_is_400() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (state, _chans) = AppState::for_test(pool);
+        let app = ingest_app(state);
+
+        let mut body = envelope_body(&format!(r#"{{"dsn":"https://{VALID_KEY}@host/1"}}"#));
+        body.push_str(&"x".repeat(2048));
+        let frames: Vec<_> = body
+            .as_bytes()
+            .chunks(512)
+            .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()))
+            .collect();
+        let body = Body::from_stream(futures::stream::iter(frames));
+        let resp = app
+            .oneshot(ingest_request("/api/1/envelope", body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn keyless_envelope_without_a_dsn_is_401_and_counts() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (mut state, _chans) = AppState::for_test(pool);
+
+        for body in [envelope_body("{}"), envelope_body("nope"), String::new()] {
+            state.ingest_failure_limiter = nearly_spent_limiter();
+            let req = ingest_request("/api/1/envelope", body.clone());
+            let status = ingest_app(state.clone())
+                .oneshot(req)
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body:?}");
+            assert_one_failure_recorded(&state.ingest_failure_limiter, &body);
+        }
+    }
+
+    #[tokio::test]
+    async fn over_budget_keyless_envelope_is_not_read() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (state, _chans) = AppState::for_test(pool);
+        for _ in 0..100 {
+            state.ingest_failure_limiter.record_failure("127.0.0.1");
+        }
+
+        let (req, polled) = streamed_request("/api/1/envelope", 1, 16);
+        let status = ingest_app(state).oneshot(req).await.unwrap().status();
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(!polled.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn budget_spent_during_the_header_read_refuses_the_key() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (state, _chans) = AppState::for_test(pool);
+        let limiter = state.ingest_failure_limiter.clone();
+        let line = format!("{{\"dsn\":\"https://{VALID_KEY}@host/1\"}}\n");
+        let body = Body::from_stream(futures::stream::once(async move {
+            for _ in 0..100 {
+                limiter.record_failure("127.0.0.1");
+            }
+            Ok::<_, std::io::Error>(line.into_bytes())
+        }));
+
+        let resp = ingest_app(state.clone())
+            .oneshot(ingest_request("/api/1/envelope", body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(state.auth_cache.get(VALID_KEY).is_none());
+    }
+
+    #[tokio::test]
+    async fn keyless_body_is_read_to_the_first_newline_only() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (mut state, _chans) = AppState::for_test(pool);
+
+        let refused = format!("{{\"dsn\":\"https://{}@host/1\"}}\n", "k".repeat(300));
+        for (case, frames) in [
+            ("no dsn", vec![b"{}".to_vec(), b"\n".to_vec()]),
+            ("refused key", vec![refused.into_bytes()]),
+            ("no newline in 16 KiB", vec![vec![b' '; 1024]; 16]),
+        ] {
+            state.ingest_failure_limiter = nearly_spent_limiter();
+            let app = routes(64 * 1024, 64 * 1024).with_state(state.clone());
+            let polled = Arc::new(AtomicUsize::new(0));
+            let expected = frames.len();
+            let body = frames_then_panic(frames, polled.clone());
+            let req = ingest_request("/api/1/envelope", body);
+            let status = app.oneshot(req).await.unwrap().status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{case}");
+            assert_eq!(polled.load(Ordering::SeqCst), expected, "{case}");
+            assert_one_failure_recorded(&state.ingest_failure_limiter, case);
+        }
+    }
+
+    #[tokio::test]
+    async fn non_json_first_line_is_400() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (state, _chans) = AppState::for_test(pool);
+        let app = ingest_app(state);
+
+        for body in [envelope_body("nope"), envelope_body(""), String::new()] {
+            let uri = format!("/api/1/envelope?sentry_key={VALID_KEY}");
+            let req = ingest_request(&uri, body.clone());
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
         }
     }
 }

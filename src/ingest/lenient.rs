@@ -52,6 +52,19 @@ pub fn message_text(json: &Value) -> Option<String> {
         })
 }
 
+/// The event's exceptions. `exception` is `{"values": [...]}`, a bare array, or
+/// a single exception object.
+pub(crate) fn exception_values(json: &Value) -> &[Value] {
+    match json.get("exception") {
+        Some(Value::Array(values)) => values,
+        Some(exc @ Value::Object(fields)) if !fields.is_empty() => match fields.get("values") {
+            Some(values) => values.as_array().map_or(&[], Vec::as_slice),
+            None => std::slice::from_ref(exc),
+        },
+        _ => &[],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

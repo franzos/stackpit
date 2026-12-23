@@ -137,7 +137,11 @@ pub(crate) async fn list_org_traces_with_scan_limit(
             project_count: row.get_u64("project_count"),
             first_timestamp: row.get("first_timestamp"),
             last_timestamp: row.get("last_timestamp"),
-            extent_ms: row.get::<Option<i64>, _>("extent_ms").map(|ms| ms.max(0)),
+            extent_ms: row
+                .try_get::<Option<i64>, _>("extent_ms")
+                .ok()
+                .flatten()
+                .map(|ms| ms.max(0)),
             root_name: row
                 .get_opt_string("root_name")
                 .or_else(|| row.get_opt_string("any_name")),

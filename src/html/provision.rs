@@ -281,7 +281,7 @@ pub async fn provision_submit(
 
     // Single-use: clear the cookie on every POST (success, partial, or skip).
     let mut resp = if cap_hit {
-        crate::html::flash::redirect("/web/", ORG_CAP_REACHED)
+        crate::html::flash::redirect("/web/projects/", ORG_CAP_REACHED)
     } else {
         Redirect::to("/web/").into_response()
     };
@@ -577,5 +577,64 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn project_list_shows_the_cap_banner() {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use axum::routing::{get, post};
+        use tower::ServiceExt;
+
+        let pool = crate::db::open_test_pool().await;
+        let iss = "https://idp.test";
+        let user = users::upsert_from_oidc(&pool, iss, "alice", None, None)
+            .await
+            .unwrap();
+        let (mut state, _chans) = AppState::for_test(pool);
+        let enc = SecretEncryptor::for_tests();
+        let ps = new_state(vec![claim("org-new")], iss.into(), user.user_id);
+        let cookie = format!("{PROVISION_COOKIE}={}", pack(&enc, &ps).unwrap());
+        state.encryptor = Some(std::sync::Arc::new(enc));
+        state.license = crate::commercial::LicenseHandle::new(capped_license(Some(0)), 0);
+
+        let auth = AuthContext::User {
+            iss: iss.into(),
+            sub: "alice".into(),
+            principal_id: stackpit_auth::PrincipalId::Session(uuid::Uuid::new_v4()),
+        };
+        let app = axum::Router::new()
+            .route("/web/provision", post(provision_submit))
+            .route("/web/projects/", get(crate::html::project_list::handler))
+            .layer(Extension(auth))
+            .layer(Extension(crate::orgs::extractor::ActiveOrg::bare(1, None)))
+            .with_state(state);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/web/provision")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::from("org_ids=org-new"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let location = resp.headers()[header::LOCATION].to_str().unwrap();
+        assert_eq!(location, "/web/projects/?flash=org-cap-reached");
+
+        let page = app
+            .oneshot(Request::get(location).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(page.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            html.contains("organization limit is reached"),
+            "the banner must render: {html}"
+        );
     }
 }

@@ -21,6 +21,7 @@ impl std::error::Error for InvalidInput {}
 const DIGEST_INTERVAL_SECS: std::ops::RangeInclusive<i64> = 300..=31_536_000;
 const ALERT_WINDOW_SECS: std::ops::RangeInclusive<i64> = 60..=2_592_000;
 const MAX_ALERT_RULES_PER_ORG: i64 = 200;
+const MAX_DIGESTS_PER_ORG: i64 = 200;
 
 fn check_range(field: &str, value: i64, range: &std::ops::RangeInclusive<i64>) -> Result<()> {
     if range.contains(&value) {
@@ -307,14 +308,30 @@ pub async fn create_digest_schedule(
     interval_secs: i64,
 ) -> Result<i64> {
     check_range("interval_secs", interval_secs, &DIGEST_INTERVAL_SECS)?;
+    // Count-then-insert: concurrent creates can overshoot the cap slightly.
+    let count: i64 = sqlx::query_scalar(sql!(
+        "SELECT COUNT(*) FROM digest_schedules WHERE org_id = ?1"
+    ))
+    .bind(org_id)
+    .fetch_one(pool)
+    .await?;
+    if count >= MAX_DIGESTS_PER_ORG {
+        return Err(InvalidInput(format!(
+            "an organization can have at most {MAX_DIGESTS_PER_ORG} digest schedules"
+        ))
+        .into());
+    }
+    // One clock for both columns: `last_sent <= created_at` means never sent.
+    let now = chrono::Utc::now().timestamp();
     #[cfg(feature = "sqlite")]
     {
         let result = sqlx::query(sql!(
-            "INSERT INTO digest_schedules (org_id, project_id, interval_secs) VALUES (?1, ?2, ?3)"
+            "INSERT INTO digest_schedules (org_id, project_id, interval_secs, last_sent, created_at) VALUES (?1, ?2, ?3, ?4, ?4)"
         ))
         .bind(org_id)
         .bind(project_id.map(|v| v as i64))
         .bind(interval_secs)
+        .bind(now)
         .execute(pool)
         .await?;
         Ok(result.last_insert_rowid())
@@ -322,11 +339,12 @@ pub async fn create_digest_schedule(
     #[cfg(not(feature = "sqlite"))]
     {
         let row = sqlx::query(sql!(
-            "INSERT INTO digest_schedules (org_id, project_id, interval_secs) VALUES (?1, ?2, ?3) RETURNING id"
+            "INSERT INTO digest_schedules (org_id, project_id, interval_secs, last_sent, created_at) VALUES (?1, ?2, ?3, ?4, ?4) RETURNING id"
         ))
         .bind(org_id)
         .bind(project_id.map(|v| v as i64))
         .bind(interval_secs)
+        .bind(now)
         .fetch_one(pool)
         .await?;
         Ok(row.get::<i64, _>("id"))
@@ -681,9 +699,14 @@ mod tests {
         let pool = open_test_db().await;
         let now = chrono::Utc::now().timestamp();
 
-        // due: last_sent = 0, interval = 3600
         let id = create_digest_schedule(&pool, 1, None, 3600).await.unwrap();
 
+        // not due at creation
+        let due = list_due_digests(&pool, now).await.unwrap();
+        assert!(due.is_empty());
+
+        // due after the interval
+        let now = now + 3700;
         let due = list_due_digests(&pool, now).await.unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, id);
@@ -765,6 +788,13 @@ mod tests {
         ))
         .bind(i64::MAX)
         .bind(huge)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(sql!(
+            "UPDATE digest_schedules SET last_sent = 0 WHERE id = ?1"
+        ))
+        .bind(normal)
         .execute(&pool)
         .await
         .unwrap();
@@ -870,6 +900,55 @@ mod tests {
         create_alert_rule(&pool, org_a, None, None, "threshold", Some(1), Some(60), 0)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn digests_are_capped_per_org() {
+        let pool = open_test_db().await;
+        let org_a = insert_org(&pool, "digest-cap-org-a").await;
+        let org_b = insert_org(&pool, "digest-cap-org-b").await;
+
+        let first = create_digest_schedule(&pool, org_a, None, 3600)
+            .await
+            .unwrap();
+        for _ in 1..200 {
+            create_digest_schedule(&pool, org_a, None, 3600)
+                .await
+                .unwrap();
+        }
+        let over = create_digest_schedule(&pool, org_a, None, 3600).await;
+        assert!(is_invalid_input(&over), "201st digest accepted");
+        assert_eq!(
+            list_digest_schedules(&pool, Some(org_a))
+                .await
+                .unwrap()
+                .len(),
+            200
+        );
+
+        create_digest_schedule(&pool, org_b, None, 3600)
+            .await
+            .unwrap();
+
+        delete_digest_schedule(&pool, first, org_a).await.unwrap();
+        create_digest_schedule(&pool, org_a, None, 3600)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_digest_is_not_due() {
+        let pool = open_test_db().await;
+        let before = chrono::Utc::now().timestamp();
+        let id = create_digest_schedule(&pool, 1, None, 3600).await.unwrap();
+
+        let schedule = get_digest_schedule(&pool, id).await.unwrap().unwrap();
+        assert!(schedule.last_sent >= before);
+        assert_eq!(schedule.last_sent, schedule.created_at);
+        assert!(list_due_digests(&pool, schedule.last_sent + 3599)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 use askama::Template;
 use axum::extract::{Form, Path, State};
 use axum::http::StatusCode;
+use email_address::EmailAddress;
 use serde::Deserialize;
 
 use crate::domain::IntegrationKind;
@@ -8,7 +9,7 @@ use crate::html::chrome::PageChrome;
 use crate::html::flash::{self, Flash};
 use crate::html::render_template;
 use crate::html::utils::Chrome;
-use crate::orgs::extractor::{require_org_owner, ActiveOrg};
+use crate::orgs::extractor::{require_org_owner, ActiveOrg, ProjectScope};
 use crate::queries;
 use crate::queries::types::Integration;
 use crate::server::AppState;
@@ -62,15 +63,74 @@ pub struct CreateForm {
     pub is_global: Option<String>,
 }
 
+const RECIPIENT_REFUSED: &str = "This integration sends from the instance's mail account, so the recipient must be the verified address of an organization member or on the domain of the instance's From address.";
+
+/// Display text isn't validated and can carry a second recipient past a domain check; so can a quoted
+/// local part, for a provider that splits its `To` on commas.
+pub(super) fn bare_address(addr: &str) -> Option<EmailAddress> {
+    if addr.contains('"') {
+        return None;
+    }
+    let options = email_address::Options::default()
+        .without_display_text()
+        .without_domain_literal();
+    EmailAddress::parse_with_options(addr, options).ok()
+}
+
+/// True when `to` belongs to an org member or sits on the instance From's domain.
+async fn is_known_recipient(
+    pool: &crate::db::DbPool,
+    org_id: i64,
+    instance_from: Option<&str>,
+    to: &str,
+) -> anyhow::Result<bool> {
+    let Some(to) = bare_address(to) else {
+        return Ok(false);
+    };
+    let from = instance_from.and_then(|f| f.parse::<EmailAddress>().ok());
+    if from.is_some_and(|f| f.domain().eq_ignore_ascii_case(to.domain())) {
+        return Ok(true);
+    }
+    let members = queries::orgs::list_org_members(pool, org_id).await?;
+    Ok(members
+        .iter()
+        .filter_map(|m| m.email.as_deref())
+        .any(|email| email.eq_ignore_ascii_case(to.as_str())))
+}
+
+/// The error to show when `to` may not receive mail on the instance's credentials.
+pub(super) async fn recipient_refusal(
+    state: &AppState,
+    chrome: &PageChrome,
+    scope: &ProjectScope,
+    provider: Option<&str>,
+    secret: Option<&str>,
+    to: &str,
+) -> Option<Flash> {
+    // No role is the superuser, who may mail anyone.
+    scope.role?;
+    let email_cfg = state.config.email.as_ref();
+    // No [email] counts as the instance account: the stored address outlives the gap.
+    if !email_cfg
+        .is_none_or(|c| crate::providers::email::uses_instance_account(c, provider, secret))
+    {
+        return None;
+    }
+    let instance_from = email_cfg.and_then(|c| c.from_address.as_deref());
+    match is_known_recipient(&state.pool, scope.org_id, instance_from, to).await {
+        Ok(true) => None,
+        Ok(false) => Some(Flash::err(RECIPIENT_REFUSED.into())),
+        Err(e) => Some(chrome.flash_err(e)),
+    }
+}
+
 /// Validates the default recipient - a global email integration must carry one.
 fn default_recipient(
     to_address: Option<&str>,
     is_global: bool,
 ) -> Result<Option<String>, &'static str> {
     match to_address.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(addr) if !email_address::EmailAddress::is_valid(addr) => {
-            Err(flash::INVALID_TO_ADDRESS)
-        }
+        Some(addr) if bare_address(addr).is_none() => Err(flash::INVALID_TO_ADDRESS),
         Some(addr) => Ok(Some(addr.to_string())),
         None if is_global => Err(flash::GLOBAL_EMAIL_NEEDS_RECIPIENT),
         None => Ok(None),
@@ -112,6 +172,19 @@ pub async fn create(
             Ok(t) => t,
             Err(key) => return flash::redirect(INTEGRATIONS_PATH, key),
         };
+        if let Some(to) = default_to.as_deref() {
+            let scope = ProjectScope {
+                org_id: active.session_org_id,
+                role: active.role,
+            };
+            let provider = form.provider.as_deref().map(str::trim);
+            let secret = form.secret.as_deref();
+            if let Some(msg) =
+                recipient_refusal(&state, &chrome, &scope, provider, secret, to).await
+            {
+                return render_list(&state, org_filter, Some(msg), &chrome).await;
+            }
+        }
         if email_cfg.lock {
             let mut cfg = serde_json::json!({
                 "provider": email_provider::provider_label(&email_cfg.provider),
@@ -2323,7 +2396,6 @@ mod tests {
             provider: Some("postmark".into()),
             from_address: Some("ceo@victim.test".into()),
             from_name: Some("CEO".into()),
-            to_address: Some("ops@example.com".into()),
             ..create_form(name, "email", "")
         };
 
@@ -2362,6 +2434,304 @@ mod tests {
             format!("{INTEGRATIONS_PATH}?flash=from-address-required"),
             "a form From cannot stand in for the instance one on borrowed credentials"
         );
+    }
+
+    const STRANGER: &str = "victim@outside.example";
+    const STORED: &str = "left@outside.example";
+
+    /// An instance sending as `alerts@company.example`, and an org owner with a verified address.
+    async fn mail_fixture() -> (AppState, ActiveOrg) {
+        let pool = crate::db::open_test_pool().await;
+        let active = owner_of(&pool, 40, 400).await;
+        let user = queries::users::upsert_from_oidc(
+            &pool,
+            "iss",
+            "sub-owner",
+            Some("owner@member.example"),
+            None,
+        )
+        .await
+        .unwrap();
+        queries::orgs::add_member(&pool, user.user_id, 40, crate::orgs::Role::Owner)
+            .await
+            .unwrap();
+        let (mut state, _chans) = AppState::for_test(pool);
+        state.encryptor = Some(std::sync::Arc::new(
+            crate::util::crypto::SecretEncryptor::for_tests(),
+        ));
+        set_mail(&mut state, false);
+        (state, active)
+    }
+
+    fn set_mail(state: &mut AppState, lock: bool) {
+        state.config = std::sync::Arc::new(crate::config::Config {
+            email: Some(crate::config::EmailConfig {
+                lock,
+                ..email_cfg(Some("alerts@company.example"))
+            }),
+            ..crate::config::Config::default()
+        });
+    }
+
+    async fn activate_with(
+        state: &AppState,
+        active: &ActiveOrg,
+        integration_id: i64,
+        to: &str,
+    ) -> Option<String> {
+        use crate::html::project_integrations as pi;
+        let r = pi::activate(
+            State(state.clone()),
+            active.clone(),
+            Chrome(test_chrome()),
+            crate::extractors::ProjectPath(400),
+            Form(pi::ActivateForm {
+                integration_id,
+                notify_new_issues: None,
+                notify_regressions: None,
+                min_level: None,
+                environment_filter: None,
+                to_address: Some(to.into()),
+                notify_threshold: None,
+                notify_digests: None,
+            }),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        stored_to(state, integration_id).await
+    }
+
+    async fn update_with(
+        state: &AppState,
+        active: &ActiveOrg,
+        integration_id: i64,
+        to: &str,
+    ) -> Option<String> {
+        use crate::html::project_integrations as pi;
+        let row = queries::integrations::get_project_integration(&state.pool, 400, integration_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let r = pi::update(
+            State(state.clone()),
+            active.clone(),
+            Chrome(test_chrome()),
+            Path((400, row.id)),
+            Form(pi::UpdateForm {
+                notify_new_issues: Some("on".into()),
+                notify_regressions: None,
+                min_level: None,
+                environment_filter: None,
+                to_address: Some(to.into()),
+                notify_threshold: None,
+                notify_digests: None,
+            }),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        stored_to(state, integration_id).await
+    }
+
+    async fn stored_to(state: &AppState, integration_id: i64) -> Option<String> {
+        queries::integrations::get_project_integration(&state.pool, 400, integration_id)
+            .await
+            .unwrap()
+            .and_then(|row| row.to_address())
+    }
+
+    async fn mail_integration(state: &AppState, name: &str, secret: Option<&str>) -> i64 {
+        let secret = secret.map(|s| state.encryptor.as_ref().unwrap().encrypt(s).unwrap());
+        queries::integrations::create_integration(
+            &state.pool,
+            40,
+            name,
+            "email",
+            None,
+            secret.as_deref(),
+            Some(r#"{"provider":"postmark"}"#),
+            secret.is_some(),
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Project row holding [`STORED`], written past the handlers.
+    async fn seed_row(state: &AppState, integration_id: i64) {
+        queries::integrations::activate_project_integration(
+            &state.pool,
+            400,
+            integration_id,
+            false,
+            false,
+            None,
+            None,
+            Some(&serde_json::json!({ "to": STORED }).to_string()),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Submits `to` at create, activate and update; true where it ended up stored.
+    async fn accepted_at(
+        state: &AppState,
+        active: &ActiveOrg,
+        secret: Option<&str>,
+        to: &str,
+    ) -> [bool; 3] {
+        let tag = crate::util::crypto::random_hex::<8>();
+        let created = format!("create-{tag}");
+        create(
+            State(state.clone()),
+            Chrome(test_chrome()),
+            active.clone(),
+            Form(CreateForm {
+                provider: Some("postmark".into()),
+                secret: secret.map(String::from),
+                to_address: Some(to.into()),
+                ..create_form(&created, "email", "")
+            }),
+        )
+        .await;
+        let json_to = serde_json::to_string(to).unwrap();
+        let created = queries::integrations::list_integrations(&state.pool, Some(40))
+            .await
+            .unwrap()
+            .iter()
+            .any(|i| {
+                i.name == created && i.config.as_deref().is_some_and(|c| c.contains(&json_to))
+            });
+
+        let fresh = mail_integration(state, &format!("activate-{tag}"), secret).await;
+        let activated = activate_with(state, active, fresh, to).await;
+
+        let seeded = mail_integration(state, &format!("update-{tag}"), secret).await;
+        seed_row(state, seeded).await;
+        let updated = update_with(state, active, seeded, to).await;
+
+        [
+            created,
+            activated.as_deref() == Some(to),
+            updated.as_deref() == Some(to),
+        ]
+    }
+
+    #[tokio::test]
+    async fn stranger_is_refused_on_instance_mail() {
+        let (mut state, active) = mail_fixture().await;
+
+        for to in [
+            STRANGER,
+            "victim@outside.example, Ops <x@company.example>",
+            "\"a,victim@outside.example,b\"@company.example",
+            "x@sub.company.example",
+        ] {
+            assert_eq!(
+                accepted_at(&state, &active, None, to).await,
+                [false; 3],
+                "{to} on a borrowed token"
+            );
+        }
+
+        let r = create(
+            State(state.clone()),
+            Chrome(test_chrome()),
+            active.clone(),
+            Form(CreateForm {
+                provider: Some("postmark".into()),
+                to_address: Some(STRANGER.into()),
+                ..create_form("refused", "email", "")
+            }),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(r.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("mail account, so the recipient must be"));
+
+        set_mail(&mut state, true);
+        assert_eq!(
+            accepted_at(&state, &active, Some("own"), STRANGER).await,
+            [false; 3],
+            "a locked mailer ignores the integration's own token"
+        );
+    }
+
+    #[tokio::test]
+    async fn member_and_sender_domain_are_allowed() {
+        let (state, active) = mail_fixture().await;
+        for to in [
+            "owner@member.example",
+            "Owner@Member.example",
+            "ops@company.example",
+            "ops@COMPANY.example",
+        ] {
+            assert_eq!(
+                accepted_at(&state, &active, None, to).await,
+                [true; 3],
+                "{to}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn own_token_may_mail_anyone() {
+        let (state, active) = mail_fixture().await;
+        assert_eq!(
+            accepted_at(&state, &active, Some("own"), STRANGER).await,
+            [true; 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn superuser_is_exempt() {
+        let (state, _) = mail_fixture().await;
+        let superuser = ActiveOrg::bare(40, None);
+        assert_eq!(
+            accepted_at(&state, &superuser, None, STRANGER).await,
+            [true; 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn unchanged_address_is_not_checked() {
+        let (state, active) = mail_fixture().await;
+        let id = mail_integration(&state, "stored", None).await;
+        seed_row(&state, id).await;
+
+        update_with(&state, &active, id, STORED).await;
+        let row = queries::integrations::get_project_integration(&state.pool, 400, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.notify_new_issues, "the update went through");
+        assert_eq!(row.to_address().as_deref(), Some(STORED));
+
+        activate_with(&state, &active, id, STORED).await;
+        let row = queries::integrations::get_project_integration(&state.pool, 400, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.notify_new_issues, "the re-activation went through");
+        assert_eq!(row.to_address().as_deref(), Some(STORED));
+
+        let named = "Ops <left@outside.example>";
+        sqlx::query(crate::db::sql!(
+            "UPDATE project_integrations SET config = ?1"
+        ))
+        .bind(serde_json::json!({ "to": named }).to_string())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        update_with(&state, &active, id, named).await;
+        let row = queries::integrations::get_project_integration(&state.pool, 400, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.notify_new_issues, "a stored display name can stay");
     }
 
     // The success path is not reachable here: every non-email kind passes through

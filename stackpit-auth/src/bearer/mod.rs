@@ -268,7 +268,10 @@ impl BearerGate {
 
         let basic_auth = match (cfg.introspection_client_id, cfg.introspection_client_secret) {
             (Some(id), Some(secret)) => {
-                let raw = format!("{id}:{}", secret.expose_secret());
+                // RFC 6749 §2.3.1: both halves are form-encoded before they are joined.
+                let encode =
+                    |s: &str| -> String { form_urlencoded::byte_serialize(s.as_bytes()).collect() };
+                let raw = format!("{}:{}", encode(&id), encode(secret.expose_secret()));
                 let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
                 Some(SecretString::from(format!("Basic {encoded}")))
             }
@@ -551,6 +554,22 @@ mod tests {
         assert!(
             !dbg.contains("not-this-either-clientsecret"),
             "introspection_client_secret leaked via Debug: {dbg}"
+        );
+    }
+
+    #[test]
+    fn introspection_credentials_are_form_encoded() {
+        let gate = base_gate(|c| {
+            c.introspection_client_id = Some("stackpit:mcp".to_string());
+            c.introspection_client_secret = Some(SecretString::from("a+b%c d".to_string()));
+        });
+        let header = gate.inner.basic_auth.as_ref().unwrap().expose_secret();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(header.strip_prefix("Basic ").unwrap())
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(decoded).unwrap(),
+            "stackpit%3Amcp:a%2Bb%25c+d"
         );
     }
 

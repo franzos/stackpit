@@ -341,7 +341,7 @@
             <td class="text-tabular">{{ att.size|filesizeformat }}</td>
             <td>
               <a class="btn btn-ghost"
-                 href="/web/projects/{{ event.project_id }}/events/{{ event.event_id }}/attachments/{{ att.filename }}">{{ chrome.t("event-detail-download") }}</a>
+                 href="/web/projects/{{ event.project_id }}/events/{{ event.event_id }}/attachments/{{ att.filename|urlencode_strict }}">{{ chrome.t("event-detail-download") }}</a>
             </td>
           </tr>
         {% endfor %}

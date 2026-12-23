@@ -111,6 +111,14 @@ pub async fn parse_artifact_bundle(
 }
 
 pub fn parse_artifact_bundle_sync(zip_data: &[u8]) -> Result<Vec<SourcemapEntry>> {
+    parse_bundle_capped(zip_data, MAX_BUNDLE_ENTRY_BYTES, MAX_BUNDLE_TOTAL_BYTES)
+}
+
+fn parse_bundle_capped(
+    zip_data: &[u8],
+    max_entry: usize,
+    max_total: usize,
+) -> Result<Vec<SourcemapEntry>> {
     let cursor = std::io::Cursor::new(zip_data);
     let mut archive = zip::ZipArchive::new(cursor).context("invalid ZIP archive")?;
 
@@ -121,10 +129,10 @@ pub fn parse_artifact_bundle_sync(zip_data: &[u8]) -> Result<Vec<SourcemapEntry>
         );
     }
 
+    let mut total: usize = 0;
     // Manifest may be at the root or under artifact-bundle/.
-    let manifest: serde_json::Value = try_read_manifest(&mut archive)?;
+    let manifest = try_read_manifest(&mut archive, max_entry, max_total, &mut total)?;
 
-    let mut total_bytes: usize = 0;
     let mut entries = Vec::new();
 
     if let Some(files) = manifest.get("files").and_then(|f| f.as_object()) {
@@ -146,20 +154,15 @@ pub fn parse_artifact_bundle_sync(zip_data: &[u8]) -> Result<Vec<SourcemapEntry>
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
 
-            let data = match read_zip_entry(&mut archive, zip_path) {
+            let read = read_zip_entry(&mut archive, zip_path, max_entry, &mut total);
+            check_total(total, max_total)?;
+            let data = match read {
                 Ok(d) => d,
                 Err(e) => {
                     tracing::warn!("skipping {zip_path:?}: {e}");
                     continue;
                 }
             };
-
-            total_bytes = total_bytes.saturating_add(data.len());
-            if total_bytes > MAX_BUNDLE_TOTAL_BYTES {
-                anyhow::bail!(
-                    "bundle exceeds total decompressed size limit ({total_bytes} > {MAX_BUNDLE_TOTAL_BYTES})"
-                );
-            }
 
             entries.push(SourcemapEntry {
                 debug_id,
@@ -171,7 +174,7 @@ pub fn parse_artifact_bundle_sync(zip_data: &[u8]) -> Result<Vec<SourcemapEntry>
 
     // Fallback when no manifest entries: scan .map files for embedded debug_id.
     if entries.is_empty() {
-        entries = scan_for_sourcemaps(&mut archive)?;
+        entries = scan_for_sourcemaps(&mut archive, max_entry, max_total, &mut total)?;
     }
 
     Ok(entries)
@@ -179,9 +182,14 @@ pub fn parse_artifact_bundle_sync(zip_data: &[u8]) -> Result<Vec<SourcemapEntry>
 
 fn try_read_manifest(
     archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    max_entry: usize,
+    max_total: usize,
+    total: &mut usize,
 ) -> Result<serde_json::Value> {
     for name in &["manifest.json", "artifact-bundle/manifest.json"] {
-        if let Ok(data) = read_zip_entry(archive, name) {
+        let read = read_zip_entry(archive, name, max_entry, total);
+        check_total(*total, max_total)?;
+        if let Ok(data) = read {
             if let Ok(val) = serde_json::from_slice(&data) {
                 return Ok(val);
             }
@@ -216,20 +224,30 @@ fn normalize_debug_id(id: &str) -> String {
         .to_lowercase()
 }
 
+fn check_total(total: usize, max_total: usize) -> Result<()> {
+    if total > max_total {
+        anyhow::bail!("bundle exceeds total decompressed size limit ({total} > {max_total})");
+    }
+    Ok(())
+}
+
+/// Adds the decompressed bytes to `total` even when the read fails, so callers check it before the result.
 fn read_zip_entry(
     archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     name: &str,
+    max_entry: usize,
+    total: &mut usize,
 ) -> Result<Vec<u8>> {
     let file = archive.by_name(name)?;
     // `file.size()` is attacker-controlled; `Read::take` bounds the decompressed read against zip bombs.
-    let cap = file.size().min(MAX_BUNDLE_ENTRY_BYTES as u64) as usize;
+    let cap = file.size().min(max_entry as u64) as usize;
     let mut buf = Vec::with_capacity(cap);
-    let limit = MAX_BUNDLE_ENTRY_BYTES as u64 + 1;
-    let mut bounded = file.take(limit);
-    bounded.read_to_end(&mut buf)?;
-    if buf.len() > MAX_BUNDLE_ENTRY_BYTES {
+    let read = file.take(max_entry as u64 + 1).read_to_end(&mut buf);
+    *total = total.saturating_add(buf.len());
+    read?;
+    if buf.len() > max_entry {
         anyhow::bail!(
-            "bundle entry {name} exceeds size limit ({} > {MAX_BUNDLE_ENTRY_BYTES})",
+            "bundle entry {name:?} exceeds size limit ({} > {max_entry})",
             buf.len()
         );
     }
@@ -239,8 +257,10 @@ fn read_zip_entry(
 /// Fallback: scan all .map files in the archive for embedded debug_id
 fn scan_for_sourcemaps(
     archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    max_entry: usize,
+    max_total: usize,
+    total: &mut usize,
 ) -> Result<Vec<SourcemapEntry>> {
-    let mut total_bytes: usize = 0;
     let mut entries = Vec::new();
     let names: Vec<String> = (0..archive.len())
         .filter_map(|i| {
@@ -253,17 +273,9 @@ fn scan_for_sourcemaps(
         if !name.ends_with(".map") {
             continue;
         }
-        let data = match read_zip_entry(archive, name) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-
-        total_bytes = total_bytes.saturating_add(data.len());
-        if total_bytes > MAX_BUNDLE_TOTAL_BYTES {
-            anyhow::bail!(
-                "bundle exceeds total decompressed size limit ({total_bytes} > {MAX_BUNDLE_TOTAL_BYTES})"
-            );
-        }
+        let read = read_zip_entry(archive, name, max_entry, total);
+        check_total(*total, max_total)?;
+        let Ok(data) = read else { continue };
 
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&data) {
             let debug_id = val
@@ -288,7 +300,7 @@ fn scan_for_sourcemaps(
 // Frame resolution
 
 /// Context lines to show above/below the error line
-const CONTEXT_LINES: usize = 5;
+const CONTEXT_LINES: u32 = 5;
 
 /// Resolve a minified stack frame using a parsed sourcemap.
 pub fn resolve_frame(sm: &sourcemap::SourceMap, line: u32, col: u32) -> Option<ResolvedFrame> {
@@ -302,12 +314,12 @@ pub fn resolve_frame(sm: &sourcemap::SourceMap, line: u32, col: u32) -> Option<R
     let filename = token.get_source().unwrap_or("<unknown>").to_string();
     let function = token.get_name().map(|s| s.to_string());
 
-    let (context_line, pre_context, post_context) =
-        if let Some(source) = sm.get_source_contents(src_id) {
-            extract_context(source, orig_line as usize)
-        } else {
-            (None, Vec::new(), Vec::new())
-        };
+    let (context_line, pre_context, post_context) = if let Some(source) = sm.get_source_view(src_id)
+    {
+        extract_context(source, orig_line)
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
 
     Some(ResolvedFrame {
         filename,
@@ -320,28 +332,29 @@ pub fn resolve_frame(sm: &sourcemap::SourceMap, line: u32, col: u32) -> Option<R
     })
 }
 
-fn extract_context(source: &str, line_idx: usize) -> (Option<String>, Vec<String>, Vec<String>) {
-    let lines: Vec<&str> = source.lines().collect();
-
-    if line_idx >= lines.len() {
+fn extract_context(
+    source: &sourcemap::SourceView,
+    line_idx: u32,
+) -> (Option<String>, Vec<String>, Vec<String>) {
+    // `get_line` reports an empty extra line after a final newline.
+    let line_at = |i: u32| {
+        source
+            .get_line(i)
+            .filter(|l| !l.is_empty() || source.get_line(i.saturating_add(1)).is_some())
+    };
+    let Some(line) = line_at(line_idx) else {
         return (None, Vec::new(), Vec::new());
-    }
+    };
+    let lines = |range: std::ops::Range<u32>| -> Vec<String> {
+        range.map_while(line_at).map(str::to_string).collect()
+    };
+    let next = line_idx.saturating_add(1);
 
-    let context_line = Some(lines[line_idx].to_string());
-
-    let pre_start = line_idx.saturating_sub(CONTEXT_LINES);
-    let pre_context: Vec<String> = lines[pre_start..line_idx]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-
-    let post_end = (line_idx + 1 + CONTEXT_LINES).min(lines.len());
-    let post_context: Vec<String> = lines[line_idx + 1..post_end]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-
-    (context_line, pre_context, post_context)
+    (
+        Some(line.to_string()),
+        lines(line_idx.saturating_sub(CONTEXT_LINES)..line_idx),
+        lines(next..next.saturating_add(CONTEXT_LINES)),
+    )
 }
 
 // DB helpers
@@ -357,7 +370,10 @@ pub async fn store_sourcemap(pool: &DbPool, entry: &SourcemapEntry, project_id: 
     sqlx::query(sql!(
         "INSERT INTO sourcemaps (debug_id, source_url, data, project_id)
          VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (project_id, debug_id) DO UPDATE SET data = ?3, source_url = ?2"
+         ON CONFLICT (project_id, debug_id) DO UPDATE SET
+             data = excluded.data,
+             source_url = excluded.source_url,
+             created_at = excluded.created_at"
     ))
     .bind(&entry.debug_id)
     .bind(entry.source_url.as_deref())
@@ -628,6 +644,96 @@ mod tests {
             source_url: None,
             data: map_with_source(source),
         }
+    }
+
+    #[test]
+    fn resolved_frame_carries_the_surrounding_source_lines() {
+        // "AAMA" maps generated 0:0 to line 6 of the first source.
+        let resolve = |line_count: usize, end: &str| {
+            let source: Vec<_> = (0..line_count).map(|i| format!("l{i}")).collect();
+            let map = serde_json::json!({
+                "version": 3, "sources": ["a.ts"], "names": [], "mappings": "AAMA",
+                "sourcesContent": [source.join("\n") + end],
+            });
+            let sm = sourcemap::SourceMap::from_slice(map.to_string().as_bytes()).unwrap();
+            resolve_frame(&sm, 1, 1).unwrap()
+        };
+
+        let frame = resolve(20, "");
+        assert_eq!(frame.lineno, 7);
+        assert_eq!(frame.pre_context, ["l1", "l2", "l3", "l4", "l5"]);
+        assert_eq!(frame.context_line.as_deref(), Some("l6"));
+        assert_eq!(frame.post_context, ["l7", "l8", "l9", "l10", "l11"]);
+
+        for end in ["", "\n"] {
+            assert_eq!(resolve(8, end).post_context, ["l7"]);
+        }
+        assert_eq!(resolve(8, "\n\nx").post_context, ["l7", "", "x"]);
+
+        let past_the_end = resolve(3, "");
+        assert_eq!(past_the_end.context_line, None);
+        assert!(past_the_end.pre_context.is_empty());
+    }
+
+    fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in files {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn failed_entries_count_toward_the_total() {
+        const MAX_ENTRY: usize = 512;
+        let assert_total = |zip: &[u8], total: usize| {
+            assert!(parse_bundle_capped(zip, MAX_ENTRY, total).is_ok());
+            assert!(parse_bundle_capped(zip, MAX_ENTRY, total - 1).is_err());
+        };
+        let oversized = [b'x'; 2 * MAX_ENTRY];
+
+        // Not named `.map`, so the fallback scan leaves them alone.
+        let manifest = serde_json::json!({ "files": {
+            "a": { "type": "source_map", "debug_id": "aaaaaaaa1111" },
+            "b": { "type": "source_map", "debug_id": "bbbbbbbb2222" },
+        } })
+        .to_string();
+        let listed = zip_of(&[
+            ("manifest.json", manifest.as_bytes()),
+            ("a", &oversized),
+            ("b", &oversized),
+        ]);
+        assert_total(&listed, manifest.len() + 2 * (MAX_ENTRY + 1));
+
+        let scanned = zip_of(&[("a.map", &oversized), ("b.map", &oversized)]);
+        assert_total(&scanned, 2 * (MAX_ENTRY + 1));
+
+        let mut corrupt = zip_of(&[("a.map", b"checksummed")]);
+        let at = corrupt.windows(11).position(|w| w == b"checksummed");
+        corrupt[at.unwrap()] ^= 1;
+        assert_total(&corrupt, 11);
+    }
+
+    #[tokio::test]
+    async fn reuploaded_sourcemap_gets_a_new_age() {
+        let pool = open_test_pool().await;
+        let map = entry("aaaaaaaa1111", "a.js");
+        store_sourcemap(&pool, &map, 1).await.unwrap();
+        sqlx::query(sql!("UPDATE sourcemaps SET created_at = 1000"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        store_sourcemap(&pool, &map, 1).await.unwrap();
+        assert_eq!(cleanup_old_sourcemaps(&pool, 3600).await.unwrap(), 0);
+        assert!(load_sourcemap(&pool, "aaaaaaaa1111", 1)
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

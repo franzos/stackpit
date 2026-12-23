@@ -184,15 +184,19 @@ pub(super) async fn get_trace(
     target: Target,
 ) -> Result<Value, ToolError> {
     let project_id = i64_arg(args, "project_id")?;
-    let trace_id = str_arg(args, "trace_id")?;
+    let trace_id = str_arg(args, "trace_id")?.trim().to_ascii_lowercase();
     debug_assert_eq!(target, Target::Project(project_id));
 
     // Project-scoped spans, unlike the web UI's trace page: a distributed trace
     // spans projects, and this caller is only entitled to one of them.
     let (spans, errors, root) = tokio::join!(
-        crate::queries::spans::get_trace_spans_for_project(&ctx.pool, project_id as u64, trace_id),
-        crate::queries::spans::get_trace_errors_for_project(&ctx.pool, project_id as u64, trace_id),
-        crate::queries::spans::get_trace_root(&ctx.pool, project_id as u64, trace_id),
+        crate::queries::spans::get_trace_spans_for_project(&ctx.pool, project_id as u64, &trace_id),
+        crate::queries::spans::get_trace_errors_for_project(
+            &ctx.pool,
+            project_id as u64,
+            &trace_id
+        ),
+        crate::queries::spans::get_trace_root(&ctx.pool, project_id as u64, &trace_id),
     );
     let spans = spans.map_err(|e| internal("get_trace", format!("{e:#}")))?;
     let errors = errors.map_err(|e| internal("get_trace", format!("{e:#}")))?;
@@ -425,6 +429,26 @@ mod tests {
         assert_eq!(out["truncation"]["truncated"], false);
         // Display geometry is for the web UI, not for a model.
         assert!(spans[0].get("offset_pct").is_none());
+    }
+
+    #[tokio::test]
+    async fn get_trace_normalises_the_trace_id() {
+        let pool = crate::db::open_test_pool().await;
+        let org = seed(&pool, "trace-case", 4035).await;
+        let id = "aabbccddeeff00112233445566778899";
+        insert_span(&pool, "s1", id, None, 4035, 100, 0, 50, None).await;
+
+        let principal = McpPrincipal::for_test(SCOPE_EVENTS_READ, vec![(org, Role::Owner)]);
+        let out = call(
+            &pool,
+            principal,
+            "get_trace",
+            json!({ "project_id": 4035, "trace_id": format!(" {} ", id.to_uppercase()) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["trace_id"], id);
+        assert_eq!(out["span_count"], 1);
     }
 
     // The spans lookup keys on trace id alone, so the project argument is the

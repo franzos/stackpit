@@ -258,7 +258,7 @@
               </td>
               <td class="text-tabular">{{ s.interval_secs }}s</td>
               <td class="text-muted">
-                {% if s.last_sent == 0 %}
+                {% if s.last_sent <= s.created_at %}
                   {{ chrome.t("alerts-never") }}
                 {% else %}
                   <time datetime="{{ s.last_sent|format_ts }}"

@@ -13,7 +13,8 @@ pub async fn security_headers_middleware(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::http::HeaderValue;
-    let is_web = req.uri().path().starts_with("/web/");
+    let path = req.uri().path();
+    let no_store = path.starts_with("/web/") || path.starts_with("/api/");
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.insert(
@@ -39,10 +40,10 @@ pub async fn security_headers_middleware(
              form-action 'self'",
         ),
     );
-    // /web/ defaults to no-store so a new page can't be cached by accident. A
+    // /web/ and /api/ default to no-store so a new page can't be cached by accident. A
     // handler that set its own value meant it -- the assets are served immutable
     // under version-stamped URLs and must survive this.
-    if is_web && !h.contains_key("cache-control") {
+    if no_store && !h.contains_key("cache-control") {
         h.insert(
             "cache-control",
             HeaderValue::from_static("no-store, private"),
@@ -94,6 +95,15 @@ mod tests {
             cache_control_for("/web/projects/", None).await,
             "no-store, private"
         );
+    }
+
+    #[tokio::test]
+    async fn api_answers_default_to_no_store() {
+        assert_eq!(
+            cache_control_for("/api/v1/projects/", None).await,
+            "no-store, private"
+        );
+        assert_eq!(cache_control_for("/health", None).await, "");
     }
 
     // The header the asset handler sets is the whole caching story; overwriting

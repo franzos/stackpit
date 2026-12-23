@@ -224,11 +224,11 @@ impl Config {
         Ok(())
     }
 
-    fn auth_enabled(&self) -> bool {
+    pub(crate) fn auth_enabled(&self) -> bool {
         self.server.admin_token.is_some() || self.auth.oauth.is_enabled()
     }
 
-    /// Call after the tracing subscriber is installed; `validate` runs before it.
+    /// Separate from `validate`, which every command runs: these only matter to `serve`.
     pub fn warn_insecure_setup(&self) {
         if self.session_cookies_unsecured() {
             tracing::warn!(

@@ -197,6 +197,23 @@ mod tests {
         assert_eq!(out.matches("href=\"/web/traces/").count(), 2);
     }
 
+    #[test]
+    fn event_list_posts_the_project_filter() {
+        let hidden = r#"<input type="hidden" name="project_id""#;
+        let mut tmpl = empty_template(langid!("en"));
+        tmpl.result.items = vec![summary("e1", None)];
+        tmpl.result.total = 1;
+        assert!(!tmpl.render().expect("render").contains(hidden));
+
+        tmpl.project_id = "7".into();
+        let out = tmpl.render().expect("render");
+        assert_eq!(
+            out.matches(&format!(r#"{hidden} value="7">"#)).count(),
+            2,
+            "the all-matching and the selected form both post it"
+        );
+    }
+
     // Empty-collection render must not leak an unresolved Fluent key in either locale.
     #[test]
     fn renders_without_missing_keys() {

@@ -93,6 +93,7 @@
         {% if !level.is_empty() %}<input type="hidden" name="level" value="{{ level }}">{% endif %}
         {% if !item_type.is_empty() %}<input type="hidden" name="item_type" value="{{ item_type }}">{% endif %}
         {% if !trace.is_empty() %}<input type="hidden" name="trace" value="{{ trace }}">{% endif %}
+        {% if !project_id.is_empty() %}<input type="hidden" name="project_id" value="{{ project_id }}">{% endif %}
         <label class="select-all-gate">
           <input type="checkbox">
           <span>{{ chrome.tv_count("common-select-all-matching", result.total as i64) }}</span>
@@ -110,6 +111,7 @@
       <input type="hidden" name="csrf_token" value="{{ chrome.csrf_token }}">
       <input type="hidden" name="action" value="delete">
       <input type="hidden" name="mode" value="selected">
+      {% if !project_id.is_empty() %}<input type="hidden" name="project_id" value="{{ project_id }}">{% endif %}
       <div class="bulk-bar">
         <button type="submit"
                 class="btn btn-danger"

@@ -9,17 +9,19 @@ use crate::db::DbPool;
 use crate::html::chrome::{Localized, PageChrome};
 use crate::html::utils::Chrome;
 use crate::html::{
-    filters, html_error, html_error_localized, render_template, HtmlError, ASSET_VERSION,
+    filters, html_error, html_error_localized, is_db_error, render_template, safe_error_message,
+    HtmlError, ASSET_VERSION,
 };
 use crate::locale::LanguageIdentifier;
 use crate::orgs::extractor::{pack, ActiveOrg, ACTIVE_ORG_COOKIE};
 use crate::orgs::{OrgKind, Role, SYSTEM_ORG_ID};
 use crate::queries::orgs::{
-    accept_invite, count_owners, count_projects_in_org, count_user_native_orgs, create_invite,
-    create_native_org, delete_org_guarded, get_invite_preview, get_org, is_current_owner,
-    list_all_orgs, list_memberships, list_org_invites, list_org_members, member_role,
-    remove_member_guarded, rename_org_slug, revoke_invite, set_member_role_guarded, slugify,
-    AcceptInviteError, DeleteOrgOutcome, RenameOutcome,
+    accept_invite, archive_org_projects, count_owners, count_projects_in_org,
+    count_user_native_orgs, create_invite, create_native_org, delete_org_guarded,
+    get_invite_preview, get_org, is_current_owner, list_all_orgs, list_memberships,
+    list_org_invites, list_org_members, member_role, remove_member_guarded, rename_org_slug,
+    revoke_invite, set_member_role_guarded, slugify, AcceptInviteError, DeleteOrgOutcome,
+    RenameOutcome,
 };
 use crate::queries::users;
 use crate::server::AppState;
@@ -187,7 +189,7 @@ pub async fn create_org_invite(
         Ok(t) => t,
         Err(e) => {
             tracing::error!("create_invite failed: {e:#}");
-            return html_error(StatusCode::FORBIDDEN, &e.to_string());
+            return org_error(StatusCode::FORBIDDEN, &e);
         }
     };
 
@@ -301,8 +303,18 @@ pub async fn set_org_slug(
             &crate::i18n::lookup(&chrome.locale, "orgs-err-slug-taken"),
             &chrome.locale,
         ),
-        Err(e) => html_error(StatusCode::BAD_REQUEST, &e.to_string()),
+        Err(e) => org_error(StatusCode::BAD_REQUEST, &e),
     }
+}
+
+/// `refused` is the status for an application error; a database error is a 500.
+fn org_error(refused: StatusCode, e: &anyhow::Error) -> axum::response::Response {
+    let status = if is_db_error(e) {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        refused
+    };
+    html_error(status, &safe_error_message(e))
 }
 
 /// `GET /web/invite/:token`: show the invite accept page.
@@ -929,26 +941,27 @@ pub async fn delete_org(
     }
 
     let kind = OrgKind::classify(org.org_id, org.is_personal, org.ext_iss.is_some());
-    match delete_org_guarded(&state.writer_pool, org_id).await {
-        Ok(DeleteOrgOutcome::NotDeletable) => html_error_localized(
-            StatusCode::BAD_REQUEST,
-            &crate::i18n::lookup(&chrome.locale, "orgs-err-not-deletable"),
-            &chrome.locale,
-        ),
-        Ok(DeleteOrgOutcome::Deleted(counts)) => {
-            // Flush the auth caches or ingestion to the deleted projects keeps working until the entries expire.
-            for pid in &counts.project_ids {
+    let actor = opt_auth
+        .as_ref()
+        .map(|e| e.0.source())
+        .map(|s| format!("{s:?}"))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let owned = state.clone();
+    let deleted = crate::util::run_to_completion(async move {
+        let forget_keys = |project_ids: &[i64]| {
+            for pid in project_ids {
                 crate::ingest::auth::invalidate_project(
-                    &state.auth_cache,
-                    &state.negative_auth_cache,
+                    &owned.auth_cache,
+                    &owned.negative_auth_cache,
                     *pid as u64,
                 );
             }
-            let actor = opt_auth
-                .as_ref()
-                .map(|e| e.0.source())
-                .map(|s| format!("{s:?}"))
-                .unwrap_or_else(|| "unknown".to_owned());
+        };
+        forget_keys(&archive_org_projects(&owned.writer_pool, org_id).await?);
+        let outcome = delete_org_guarded(&owned.writer_pool, org_id).await?;
+        if let DeleteOrgOutcome::Deleted(counts) = &outcome {
+            // Again, for a request that read the status before the archive and cached it after.
+            forget_keys(&counts.project_ids);
             tracing::warn!(
                 target: "stackpit::audit",
                 actor = %actor,
@@ -962,7 +975,18 @@ pub async fn delete_org(
                 digest_schedules = counts.digest_schedules,
                 "organization deleted"
             );
+        }
+        Ok(outcome)
+    })
+    .await;
 
+    match deleted {
+        Ok(DeleteOrgOutcome::NotDeletable) => html_error_localized(
+            StatusCode::BAD_REQUEST,
+            &crate::i18n::lookup(&chrome.locale, "orgs-err-not-deletable"),
+            &chrome.locale,
+        ),
+        Ok(DeleteOrgOutcome::Deleted(_)) => {
             let mut resp = Redirect::to("/web/organizations").into_response();
             if active_org.session_org_id == org_id {
                 let secure = state.config.server.cookies_should_be_secure();
@@ -1144,6 +1168,69 @@ mod tests {
             res.is_err(),
             "non-numeric ttl must not be silently swallowed"
         );
+    }
+
+    #[tokio::test]
+    async fn database_errors_stay_off_the_org_pages() {
+        let closed = crate::db::open_test_pool().await;
+        closed.close().await;
+        let pool = crate::db::open_test_pool().await;
+        let (mut state, _channels) = AppState::for_test(pool.clone());
+        let iss = "https://idp.test";
+        let user = users::upsert_from_oidc(&pool, iss, "db-error", None, None)
+            .await
+            .unwrap();
+        let org = create_native_org(&pool, user.user_id, "acme", "Acme")
+            .await
+            .unwrap();
+
+        let auth = || {
+            Some(Extension(AuthContext::User {
+                iss: iss.into(),
+                sub: "db-error".into(),
+                principal_id: stackpit_auth::PrincipalId::Session(uuid::Uuid::new_v4()),
+            }))
+        };
+        let active = || ActiveOrg::bare(org, Some(Role::Owner));
+        let rename = |state: AppState, slug: &str| {
+            set_org_slug(
+                State(state),
+                active(),
+                auth(),
+                Chrome(chrome(&langid!("en"))),
+                Path(org),
+                Form(RenameSlugForm { slug: slug.into() }),
+            )
+        };
+        async fn read(resp: axum::response::Response) -> (StatusCode, String) {
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        let (status, body) = read(rename(state.clone(), "!").await.into_response()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("slug cannot be empty"), "{body}");
+
+        state.writer_pool = closed;
+        let renamed = rename(state.clone(), "new-slug").await.into_response();
+        let invited = create_org_invite(
+            State(state),
+            active(),
+            auth(),
+            Path(org),
+            Form(serde_urlencoded::from_str("role=member").unwrap()),
+        )
+        .await
+        .into_response();
+        for resp in [renamed, invited] {
+            let (status, body) = read(resp).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(body.contains("internal server error"), "{body}");
+            assert!(!body.contains("pool"), "{body}");
+        }
     }
 
     // Native creation is refused with the localized message once the licence's

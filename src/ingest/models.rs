@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ingest::parse_log::ParsedLogEntry;
+use crate::ingest::parse_metric::MAX_METRIC_ENTRIES;
 use crate::ingest::parse_span::{EmbeddedSpan, SpanFields};
 
 /// Cap on tags stored per event; SDKs can send hundreds.
@@ -283,6 +284,24 @@ impl std::fmt::Display for ItemType {
     }
 }
 
+/// Queue weight of one metric row, which only exists at flush.
+const METRIC_ROW_BYTES: usize = 256;
+
+fn text_len<const N: usize>(fields: [&Option<String>; N]) -> usize {
+    fields.into_iter().flatten().map(String::len).sum()
+}
+
+fn span_text_len(f: &SpanFields) -> usize {
+    text_len([
+        &f.span_id,
+        &f.trace_id,
+        &f.parent_span_id,
+        &f.op,
+        &f.description,
+        &f.status,
+    ])
+}
+
 impl StorableEvent {
     /// New event with the required fields; everything optional defaults to None.
     pub fn new(
@@ -330,14 +349,69 @@ impl StorableEvent {
         }
     }
 
-    /// Byte weight against the queued-memory budget: the payload plus any
-    /// pre-extracted derived data carried alongside it to the flush.
+    /// Byte weight against the queued-memory budget: the payload, any
+    /// pre-extracted derived data carried alongside it, and the rows the flush
+    /// builds from it.
     pub fn queued_bytes(&self) -> usize {
         let logs: usize = self
             .log_entries
+            .iter()
+            .flatten()
+            .map(|e| {
+                let f = &e.fields;
+                size_of::<ParsedLogEntry>()
+                    + e.payload.len()
+                    + text_len([&f.level, &f.body, &f.trace_id, &f.span_id, &f.attributes])
+            })
+            .sum();
+
+        // The flush copies these into every embedded span's row.
+        let copied_per_span =
+            self.public_key.len() + text_len([&self.release, &self.environment, &self.trace_id]);
+        let embedded: usize = self
+            .embedded_spans
+            .iter()
+            .flatten()
+            .map(|s| size_of::<EmbeddedSpan>() + span_text_len(&s.fields) + copied_per_span)
+            .sum();
+        let span = self
+            .span_fields
             .as_ref()
-            .map_or(0, |l| l.iter().map(|e| e.payload.len()).sum());
-        self.payload.len() + logs
+            .map_or(0, |f| size_of::<SpanFields>() + span_text_len(f));
+
+        let sessions: usize = self
+            .session_buckets
+            .iter()
+            .map(|b| {
+                size_of::<SessionBucket>()
+                    + b.release.len()
+                    + b.environment.len()
+                    + text_len([&b.did])
+            })
+            .sum();
+
+        let tags: usize = self
+            .tags
+            .iter()
+            .map(|(k, v)| size_of::<(String, String)>() + k.len() + v.len())
+            .sum();
+
+        let metrics = if self.item_type == ItemType::Metric {
+            // Every row needs its own statsd line or JSON object.
+            let rows = 1 + memchr::memchr2_iter(b'\n', b'{', &self.payload).count();
+            METRIC_ROW_BYTES * rows.min(MAX_METRIC_ENTRIES)
+        } else {
+            0
+        };
+
+        self.payload.len()
+            + logs
+            + embedded
+            + span
+            + sessions
+            + tags
+            + text_len([&self.user_identifier])
+            + metrics
     }
 
     /// Tags counted into `issue_tag_values`: `environment` and `release` from
@@ -485,21 +559,131 @@ mod tests {
 
     #[test]
     fn queued_bytes_counts_log_entries_once() {
-        for payload in [
-            br#"{"items":[{"body":"first"},{"body":"second"}]}"#.as_slice(),
-            br#"{"body":"only","level":"info"}"#.as_slice(),
+        for (payload, text) in [
+            (
+                br#"{"items":[{"body":"first"},{"body":"second"}]}"#.as_slice(),
+                "firstsecond",
+            ),
+            (br#"{"body":"only","level":"info"}"#.as_slice(), "onlyinfo"),
         ] {
             let event = extracted(ItemType::Log, payload);
-            let entries: usize = event
-                .log_entries
-                .as_ref()
-                .expect("entries extracted")
-                .iter()
-                .map(|e| e.payload.len())
-                .sum();
-            assert!(entries > 0);
-            assert_eq!(event.queued_bytes(), entries);
+            let entries = event.log_entries.as_ref().expect("entries extracted");
+            let payloads: usize = entries.iter().map(|e| e.payload.len()).sum();
+            assert!(payloads > 0);
+            assert_eq!(
+                event.queued_bytes(),
+                payloads + entries.len() * size_of::<ParsedLogEntry>() + text.len()
+            );
         }
+    }
+
+    #[test]
+    fn queued_bytes_weighs_logs_spans_buckets_and_metrics() {
+        let base = || {
+            let mut e = StorableEvent::test_default("e1");
+            e.payload = vec![0; 10];
+            e.public_key = "key".into();
+            e
+        };
+        assert_eq!(base().queued_bytes(), 10);
+
+        let fields = SpanFields {
+            span_id: Some("1".repeat(16)),
+            trace_id: Some("2".repeat(32)),
+            parent_span_id: Some("3".repeat(16)),
+            op: Some("4".repeat(5)),
+            description: Some("5".repeat(100)),
+            status: Some("6".repeat(2)),
+            duration_ms: Some(1),
+            start_ms: Some(1),
+        };
+        let fields_text = 16 + 32 + 16 + 5 + 100 + 2;
+
+        let mut e = base();
+        e.span_fields = Some(fields.clone());
+        assert_eq!(
+            e.queued_bytes(),
+            10 + size_of::<SpanFields>() + fields_text,
+            "standalone span"
+        );
+
+        let mut e = base();
+        e.release = Some("r".repeat(20));
+        e.environment = Some("e".repeat(4));
+        e.trace_id = Some("t".repeat(32));
+        let embedded = EmbeddedSpan {
+            fields,
+            timestamp: None,
+        };
+        e.embedded_spans = Some(vec![embedded; 3]);
+        assert_eq!(
+            e.queued_bytes(),
+            10 + 3 * (size_of::<EmbeddedSpan>() + fields_text + 20 + 4 + 32 + "key".len()),
+            "embedded spans"
+        );
+
+        let mut e = base();
+        e.log_entries = Some(vec![
+            ParsedLogEntry {
+                payload: vec![0; 50],
+                compressed: false,
+                timestamp: None,
+                fields: crate::ingest::parse_log::LogFields {
+                    level: Some("info".into()),
+                    body: Some("b".repeat(30)),
+                    trace_id: Some("t".repeat(32)),
+                    span_id: Some("s".repeat(16)),
+                    attributes: Some("a".repeat(40)),
+                },
+            };
+            2
+        ]);
+        assert_eq!(
+            e.queued_bytes(),
+            10 + 2 * (size_of::<ParsedLogEntry>() + 50 + 4 + 30 + 32 + 16 + 40),
+            "logs"
+        );
+
+        let mut e = base();
+        e.session_buckets = vec![
+            SessionBucket {
+                release: "r".repeat(20),
+                environment: "e".repeat(4),
+                started_ts: 0,
+                total: 1,
+                crashed: 0,
+                errored: 0,
+                abnormal: 0,
+                did: Some("d".repeat(9)),
+                is_aggregate: false,
+            };
+            2
+        ];
+        assert_eq!(
+            e.queued_bytes(),
+            10 + 2 * (size_of::<SessionBucket>() + 20 + 4 + 9),
+            "session buckets"
+        );
+
+        let mut e = base();
+        e.tags = vec![("k".repeat(3), "v".repeat(7)), ("k".into(), "v".into())];
+        e.user_identifier = Some("u".repeat(8));
+        assert_eq!(
+            e.queued_bytes(),
+            10 + 2 * size_of::<(String, String)>() + 10 + 2 + 8,
+            "tags and user"
+        );
+
+        let metric = |payload: &str| {
+            let mut e = base();
+            e.item_type = ItemType::Metric;
+            e.payload = payload.as_bytes().to_vec();
+            e.queued_bytes() - payload.len()
+        };
+        assert_eq!(metric("a:1|c"), 256);
+        assert_eq!(metric("a:1|c\nb:1|c"), 2 * 256);
+        assert_eq!(metric(r#"[{"name":"a"},{"name":"b"}]"#), 3 * 256);
+        assert_eq!(metric(&"\n".repeat(20_000)), 10_000 * 256);
     }
 
     #[test]

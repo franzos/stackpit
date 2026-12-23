@@ -777,6 +777,44 @@ mod tests {
     }
 
     #[test]
+    fn session_sequences_count_errored_once() {
+        type Counts = (u64, u64, u64, u64);
+        // The first update of each sequence is the init; counts are (total, errored, crashed, abnormal).
+        let table: [(&[(&str, u64)], Counts); 11] = [
+            (&[("ok", 0)], (1, 0, 0, 0)),
+            (&[("ok", 0), ("ok", 1)], (1, 1, 0, 0)),
+            (
+                &[("ok", 0), ("ok", 1), ("ok", 2), ("exited", 2)],
+                (1, 1, 0, 0),
+            ),
+            (&[("ok", 1), ("exited", 1)], (1, 1, 0, 0)),
+            (&[("exited", 2)], (1, 1, 0, 0)),
+            (&[("ok", 0), ("unhandled", 1)], (1, 1, 0, 0)),
+            (&[("ok", 0), ("crashed", 1)], (1, 0, 1, 0)),
+            (&[("ok", 0), ("abnormal", 0)], (1, 0, 0, 1)),
+            (&[("ok", 0), ("ok", 1), ("crashed", 2)], (1, 1, 1, 0)),
+            // Accepted limits of counting without per-session state.
+            (&[("ok", 0), ("ok", 1), ("unhandled", 1)], (1, 2, 0, 0)),
+            (&[("ok", 0), ("exited", 2)], (1, 0, 0, 0)),
+        ];
+        for (updates, expected) in table {
+            let payloads: Vec<String> = updates
+                .iter()
+                .enumerate()
+                .map(|(i, (status, errors))| {
+                    let init = i == 0;
+                    format!(
+                        r#"{{"sid":"s1","init":{init},"status":"{status}","errors":{errors},"attrs":{{}}}}"#
+                    )
+                })
+                .collect();
+            let payloads: Vec<&str> = payloads.iter().map(String::as_str).collect();
+            let acc = accumulate_session_payloads(&payloads);
+            assert_eq!(single_session_delta(&acc), expected, "{updates:?}");
+        }
+    }
+
+    #[test]
     fn init_then_crashed_counts_one_session_one_crashed() {
         let acc = accumulate_session_payloads(&[
             r#"{"sid":"s1","init":true,"status":"ok","errors":0,"attrs":{}}"#,

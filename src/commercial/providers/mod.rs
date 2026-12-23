@@ -19,7 +19,8 @@ use crate::domain::IntegrationKind;
 /// Send a built request and bail if the response status isn't 2xx. `label`
 /// names the provider in the error (e.g. "webhook", "slack webhook").
 pub(crate) async fn send_and_check(req: reqwest::RequestBuilder, label: &str) -> Result<()> {
-    let resp = req.send().await?;
+    // For Slack and most webhooks the URL is the credential.
+    let resp = req.send().await.map_err(|e| e.without_url())?;
     if !resp.status().is_success() {
         anyhow::bail!("{label} returned {}", resp.status());
     }
@@ -159,6 +160,19 @@ mod tests {
         )));
         for kind in LICENSED {
             assert!(!may_deliver(&h, kind));
+        }
+    }
+
+    #[tokio::test]
+    async fn send_error_carries_no_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let req = reqwest::Client::new().post(format!("http://{addr}/services/T000/secret"));
+        let err = send_and_check(req, "slack webhook").await.unwrap_err();
+        for text in [err.to_string(), format!("{err:#}"), format!("{err:?}")] {
+            assert!(!text.contains("/services"), "leaked the URL: {text}");
         }
     }
 }

@@ -1,15 +1,58 @@
-use axum::body::Bytes;
+use std::borrow::Cow;
+
+use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::IntoResponse;
+use futures_util::{stream, StreamExt};
 
+use crate::endpoints::auth::request_key;
+use crate::endpoints::pipeline::{authenticate_key_and_prefilter, check_failure_budget};
 use crate::endpoints::{
-    authenticate_and_prefilter, check_event_filter, error_response, overloaded_response,
-    parse_with_size_gate, sentry_response, sentry_response_with_discarded,
+    check_event_filter, error_response, overloaded_response, parse_with_size_gate, sentry_response,
+    sentry_response_with_discarded,
 };
+use crate::ingest::auth::{extract_from_dsn, SentryAuth};
 use crate::ingest::envelope;
 use crate::ingest::models::{StorableAttachment, StorableEvent};
 use crate::server::AppState;
+
+/// Most of a body that is read before a key has been accepted.
+const MAX_KEYLESS_HEADER_BYTES: usize = 16 * 1024;
+
+#[derive(serde::Deserialize)]
+struct HeaderDsn<'a> {
+    #[serde(borrow)]
+    dsn: Option<Cow<'a, str>>,
+}
+
+fn key_from_header_line(line: &[u8]) -> Option<SentryAuth> {
+    let header: HeaderDsn = serde_json::from_slice(line).ok()?;
+    let (auth, _) = extract_from_dsn(&header.dsn?)?;
+    Some(auth)
+}
+
+/// Take the key from the envelope header, polling the body no further than its
+/// first newline. The returned request still yields the whole body.
+async fn key_from_body(request: Request) -> (Option<SentryAuth>, Request) {
+    let (parts, body) = request.into_parts();
+    let mut frames = body.into_data_stream();
+    let mut head = Vec::new();
+    let mut line_end = None;
+    while line_end.is_none() && head.len() < MAX_KEYLESS_HEADER_BYTES {
+        let Some(Ok(frame)) = frames.next().await else {
+            break;
+        };
+        let searched = frame.len().min(MAX_KEYLESS_HEADER_BYTES - head.len());
+        line_end = memchr::memchr(b'\n', &frame[..searched]).map(|i| head.len() + i);
+        head.extend_from_slice(&frame);
+    }
+    let key = line_end.and_then(|end| key_from_header_line(&head[..end]));
+
+    let head = stream::iter([Ok::<_, axum::Error>(Bytes::from(head))]);
+    let body = Body::from_stream(head.chain(frames));
+    (key, Request::from_parts(parts, body))
+}
 
 pub async fn handle(
     State(state): State<AppState>,
@@ -19,7 +62,30 @@ pub async fn handle(
     headers: HeaderMap,
     request: Request,
 ) -> impl IntoResponse {
-    let auth = match authenticate_and_prefilter(&state, &headers, &uri, project_id, addr).await {
+    let client_ip = match check_failure_budget(&state, &headers, addr) {
+        Ok(ip) => ip,
+        Err(reject) => return reject.respond(request, &state).await,
+    };
+    let (key, request) = match request_key(&headers, &uri) {
+        Some(key) => (Some(key), request),
+        None => {
+            let (key, request) = key_from_body(request).await;
+            // The client decides how long that read takes, so the budget may be spent by now.
+            if let Err(reject) = check_failure_budget(&state, &headers, addr) {
+                return reject.respond(request, &state).await;
+            }
+            (key, request)
+        }
+    };
+    let auth = match authenticate_key_and_prefilter(
+        &state,
+        &headers,
+        key,
+        project_id,
+        client_ip.as_deref(),
+    )
+    .await
+    {
         Ok(a) => a,
         Err(reject) => return reject.respond(request, &state).await,
     };

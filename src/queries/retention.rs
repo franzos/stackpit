@@ -8,13 +8,16 @@ use crate::config::{Category, Resolved, MAX_OVERRIDE_DAYS};
 use crate::db::{dyn_sql, sql, Db, DbPool};
 use crate::ingest::models::ItemType;
 
-/// Per-chunk delete cap, keeps write-lock hold short for concurrent access.
-const CHUNK_LIMIT: i64 = 5000;
+/// Rows per delete transaction; SQLite's write lock is database-wide, so ingest waits out each chunk.
+#[cfg(feature = "sqlite")]
+pub(crate) const CHUNK_LIMIT: i64 = 500;
+#[cfg(not(feature = "sqlite"))]
+pub(crate) const CHUNK_LIMIT: i64 = 5000;
 
 #[cfg(feature = "sqlite")]
-const ROW_ID: &str = "rowid";
+pub(crate) const ROW_ID: &str = "rowid";
 #[cfg(not(feature = "sqlite"))]
-const ROW_ID: &str = "ctid";
+pub(crate) const ROW_ID: &str = "ctid";
 
 /// Total order over `events` that keeps both planners on `idx_events_received`.
 #[cfg(feature = "sqlite")]
@@ -336,7 +339,7 @@ where
 }
 
 /// Pause between chunks to let a waiting writer acquire the lock.
-async fn pause() {
+pub(crate) async fn pause() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 }
 
@@ -464,54 +467,60 @@ pub(crate) fn push_pair_in_list(
     qb.push(")");
 }
 
-/// Reconcile issues touched by a retention delete: remove orphans and recount the rest.
-async fn reconcile_affected_issues(
+fn push_issue_recount(qb: &mut sqlx::QueryBuilder<crate::db::Db>, pairs: &[(i64, String)]) {
+    qb.push(
+        "UPDATE issues SET event_count = (
+            SELECT COUNT(*) FROM events
+            WHERE events.project_id = issues.project_id AND events.fingerprint = issues.fingerprint
+        ) WHERE ",
+    );
+    push_pair_in_list(qb, pairs);
+}
+
+/// Recount issues that lost events and remove the empty ones; returns the number removed.
+pub(super) async fn reconcile_affected_issues(
     tx: &mut sqlx::Transaction<'_, crate::db::Db>,
     issue_keys: &[(i64, String)],
-) -> Result<()> {
+) -> Result<u64> {
+    let mut removed = 0;
     // Chunk to stay within the DB's bind-variable limit.
     for chunk in issue_keys.chunks(500) {
-        let mut qb = sqlx::QueryBuilder::<crate::db::Db>::new(
-            "UPDATE issues SET event_count = (
-                SELECT COUNT(*) FROM events
-                WHERE events.project_id = issues.project_id AND events.fingerprint = issues.fingerprint
-            ) WHERE ",
-        );
-        push_pair_in_list(&mut qb, chunk);
+        let mut qb = sqlx::QueryBuilder::<crate::db::Db>::new("");
+        push_issue_recount(&mut qb, chunk);
         qb.build().execute(&mut **tx).await?;
 
-        // SDK tag counts can't be partially recalculated, so they go; environment and
-        // release outlive retention because the issue filters read them.
         let mut qb =
             sqlx::QueryBuilder::<crate::db::Db>::new("DELETE FROM issue_tag_values WHERE ");
         push_pair_in_list(&mut qb, chunk);
-        qb.push(" AND (tag_key NOT IN ('environment', 'release') OR (project_id, fingerprint) IN (SELECT project_id, fingerprint FROM issues WHERE ");
+        qb.push(
+            " AND (project_id, fingerprint) IN (SELECT project_id, fingerprint FROM issues WHERE ",
+        );
         push_pair_in_list(&mut qb, chunk);
-        qb.push(" AND event_count = 0))");
+        qb.push(" AND event_count = 0)");
         qb.build().execute(&mut **tx).await?;
 
         let mut qb = sqlx::QueryBuilder::<crate::db::Db>::new("DELETE FROM issues WHERE ");
         push_pair_in_list(&mut qb, chunk);
         qb.push(" AND event_count = 0");
-        qb.build().execute(&mut **tx).await?;
+        removed += qb.build().execute(&mut **tx).await?.rows_affected();
     }
 
-    Ok(())
+    Ok(removed)
 }
 
-/// Targeted reconcile of the given `(project_id, fingerprint)` keys in its own transaction.
+/// [`reconcile_affected_issues`] for the given `(project_id, fingerprint)` keys in its own transaction.
 pub async fn reconcile_after_event_delete(
     pool: &DbPool,
     fingerprints: &[(i64, String)],
-) -> Result<()> {
+) -> Result<u64> {
     if fingerprints.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
 
     let mut tx = pool.begin().await?;
-    reconcile_affected_issues(&mut tx, fingerprints).await?;
+    let removed = reconcile_affected_issues(&mut tx, fingerprints).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(removed)
 }
 
 /// Validate a stored override row; `None` (with a warning) for anything the
@@ -700,7 +709,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_keeps_environment_and_release_tags_of_surviving_issues() {
+    async fn reconcile_keeps_the_tags_of_surviving_issues() {
         let pool = open_test_db().await;
         let old = 1_000;
         let now = chrono::Utc::now().timestamp();
@@ -738,6 +747,7 @@ mod tests {
         assert_eq!(
             rows,
             vec![
+                ("fp1".to_string(), "browser".to_string()),
                 ("fp1".to_string(), "environment".to_string()),
                 ("fp1".to_string(), "release".to_string()),
             ]
@@ -977,22 +987,6 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-    }
-
-    async fn bulk_insert_error_events(pool: &DbPool, n: i64, received_at: i64, fingerprint: &str) {
-        sqlx::query(sql!(
-            "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?1)
-             INSERT INTO events (event_id, item_type, project_id, public_key, timestamp, received_at, fingerprint)
-             SELECT 'bulk-' || x, ?2, 1, 'testkey', ?3, ?3, ?4 FROM seq"
-        ))
-        .bind(n)
-        .bind(ItemType::Event.as_str())
-        .bind(received_at)
-        .bind(fingerprint)
-        .execute(pool)
-        .await
-        .unwrap();
-        insert_missing_test_payloads(pool).await;
     }
 
     async fn bulk_insert_logs(pool: &DbPool, n: i64, received_at: i64) {
@@ -1305,6 +1299,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_delete_over_one_chunk_pauses() {
+        let pool = open_test_db().await;
+        bulk_insert_error_events(&pool, OVER_ONE_CHUNK, 100, "fp-bulk").await;
+        bulk_insert_logs(&pool, OVER_ONE_CHUNK, 100).await;
+
+        for policy in [
+            Resolved {
+                errors: Some(30),
+                ..forever()
+            },
+            Resolved {
+                logs: Some(30),
+                ..forever()
+            },
+        ] {
+            let start = std::time::Instant::now();
+            let deleted = run_sweep(&pool, &policy).await.unwrap();
+            assert_eq!(deleted as i64, OVER_ONE_CHUNK);
+            assert!(start.elapsed().as_millis() >= 100, "{policy:?}");
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn issue_counts_use_a_covering_index() {
+        let pool = open_test_db().await;
+        let mut tx = plan_tx(&pool, &["events", "issues"]).await;
+        let recount = builder_plan(&mut *tx, |qb| {
+            push_issue_recount(qb, &[(1, "fp-1".into()), (2, "fp-2".into())]);
+        })
+        .await;
+        let histogram = query_plan(&mut *tx, crate::queries::events::ISSUE_HISTOGRAM_SQL, |q| {
+            q.bind(0i64).bind(1i64).bind("fp-1")
+        })
+        .await;
+
+        for plan in [recount, histogram] {
+            assert!(
+                plan.iter()
+                    .any(|d| d.contains("USING COVERING INDEX idx_events_fingerprint")),
+                "{plan:#?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn project_scope_deletes_only_that_project() {
         let pool = open_test_db().await;
         let old = chrono::Utc::now().timestamp() - 60 * DAY;
@@ -1363,6 +1403,9 @@ mod tests {
             .collect()
     }
 
+    /// Enough rows that both planners pick by cost, whatever the chunk size.
+    const PLAN_ROWS: i64 = 100_000;
+
     /// `n` old rows, a tenth errors and most of the rest transactions.
     async fn seed_mixed_events(pool: &DbPool, n: i64, received_at: i64) {
         sqlx::query(sql!(
@@ -1396,7 +1439,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
 
         let mut plans = typed_event_plans(&pool, 0).await;
-        seed_mixed_events(&pool, 20 * CHUNK_LIMIT, now - 60 * DAY).await;
+        seed_mixed_events(&pool, PLAN_ROWS, now - 60 * DAY).await;
         #[cfg(feature = "sqlite")]
         crate::db::sqlite_analyze(&pool).await.unwrap();
         #[cfg(not(feature = "sqlite"))]
@@ -1780,7 +1823,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
 
         let mut plans = override_plans(&pool, 0).await;
-        seed_mixed_events(&pool, 20 * CHUNK_LIMIT, now - 60 * DAY).await;
+        seed_mixed_events(&pool, PLAN_ROWS, now - 60 * DAY).await;
         #[cfg(feature = "sqlite")]
         crate::db::sqlite_analyze(&pool).await.unwrap();
         #[cfg(not(feature = "sqlite"))]
@@ -1967,7 +2010,7 @@ mod tests {
         let old = now - 60 * DAY;
 
         // Same item_type mix as the received-index test: leftover Postgres stats must not skew its plans.
-        seed_mixed_events(&pool, 20 * CHUNK_LIMIT, old).await;
+        seed_mixed_events(&pool, PLAN_ROWS, old).await;
         sqlx::query(sql!(
             "UPDATE events SET release = 'r' || CAST(timestamp % 200 AS TEXT)"
         ))
@@ -1979,7 +2022,7 @@ mod tests {
              INSERT INTO session_aggregates (project_id, release, environment, day_bucket, sessions_total, first_seen, last_seen)
              SELECT 1, 's' || CAST(x % 200 AS TEXT), 'production', x, 1, 0, 0 FROM seq"
         ))
-        .bind(20 * CHUNK_LIMIT)
+        .bind(PLAN_ROWS)
         .execute(&pool)
         .await
         .unwrap();

@@ -42,18 +42,21 @@ pub async fn handler(
         .await
         .map_err(|_| HtmlError(StatusCode::NOT_FOUND, "Not found".into()))?;
 
-    // Session health for just this version, reusing the health page's defensive
-    // crash-free recompute. The per-project set is small, so filter in Rust.
+    let stored_release = if version == "(no release)" {
+        ""
+    } else {
+        version.as_str()
+    };
     let health = queries::releases::get_release_health(
         &pool,
         project_id,
         None,
         queries::releases::ReleaseHealthSort::Release,
+        Some(stored_release),
     )
     .await
     .unwrap_or_default()
-    .into_iter()
-    .find(|r| r.release == version)
+    .pop()
     .map(ReleaseHealthRow::from);
 
     // Distinct error groups (issues) seen with this release.
@@ -131,6 +134,48 @@ mod tests {
                     "missing localization key for {lang} in release_detail render"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn health_for_one_release_is_found_past_200() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        sqlx::query(crate::db::sql!(
+            "INSERT INTO projects (project_id, org_id, name) VALUES (1, 1, 'p')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(crate::db::sql!(
+            "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < 250)
+             INSERT INTO session_aggregates (project_id, release, environment, day_bucket, sessions_total, first_seen, last_seen)
+             SELECT 1, 'app@1.0.' || x, 'prod', 0, 7000 + x, 0, 0 FROM seq"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::queries::test_helpers::insert_test_session_aggregate(&pool, 1, "", 0).await;
+
+        for (version, sessions) in [("app@1.0.1", 7001), ("(no release)", 1)] {
+            let (state, _chans) = AppState::for_test(pool.clone());
+            let resp = handler(
+                ActiveOrg::bare(1, None),
+                State(state),
+                ReadPool(pool.clone()),
+                Chrome(chrome_for(langid!("en"))),
+                Path((1, version.to_string())),
+                Query(serde_urlencoded::from_str("").unwrap()),
+            )
+            .await
+            .unwrap();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains(&format!("<dd class=\"text-tabular\">{sessions}</dd>")),
+                "{version}: {body}"
+            );
         }
     }
 }

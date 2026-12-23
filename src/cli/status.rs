@@ -30,25 +30,7 @@ pub async fn run(config: &Config) -> Result<()> {
     println!("\x1b[1m  Security\x1b[0m");
     println!();
 
-    if config.server.admin_token.is_some() {
-        println!("    Admin auth      \x1b[32menabled\x1b[0m");
-    } else {
-        let addr: std::net::SocketAddr = config
-            .server
-            .bind
-            .parse()
-            .unwrap_or_else(|_| "127.0.0.1:3000".parse().unwrap());
-        if addr.ip().is_loopback() {
-            println!(
-                "    Admin auth      \x1b[33mdisabled\x1b[0m \x1b[2m(OK -- bound to loopback)\x1b[0m"
-            );
-        } else {
-            println!(
-                "    Admin auth      \x1b[31mdisabled\x1b[0m \x1b[2m(exposed on {}!)\x1b[0m",
-                addr.ip()
-            );
-        }
-    }
+    println!("{}", admin_auth_line(config));
 
     let is_valid_key = |k: &str| {
         hex::decode(k.trim())
@@ -272,6 +254,26 @@ pub async fn run(config: &Config) -> Result<()> {
     Ok(())
 }
 
+fn admin_auth_line(config: &Config) -> String {
+    if config.auth_enabled() {
+        return "    Admin auth      \x1b[32menabled\x1b[0m".to_string();
+    }
+    let addr: std::net::SocketAddr = config
+        .server
+        .bind
+        .parse()
+        .unwrap_or_else(|_| "127.0.0.1:3000".parse().unwrap());
+    if addr.ip().is_loopback() {
+        "    Admin auth      \x1b[33mdisabled\x1b[0m \x1b[2m(OK -- bound to loopback)\x1b[0m"
+            .to_string()
+    } else {
+        format!(
+            "    Admin auth      \x1b[31mdisabled\x1b[0m \x1b[2m(exposed on {}!)\x1b[0m",
+            addr.ip()
+        )
+    }
+}
+
 fn format_retention(days: Option<u32>) -> String {
     match days {
         Some(d) => format!("{d} days"),
@@ -302,4 +304,25 @@ fn mask_postgres_url(url: &str) -> String {
         }
     }
     url.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_auth_line_counts_sso_as_auth() {
+        let mut config = Config::default();
+        config.server.bind = "0.0.0.0:3000".into();
+        assert!(admin_auth_line(&config).contains("exposed on 0.0.0.0!"));
+
+        let oauth = &mut config.auth.oauth;
+        oauth.issuer_url = Some("https://idp.test".into());
+        oauth.client_id = Some("stackpit".into());
+        oauth.client_secret = Some("s3cret".to_string().into());
+        oauth.redirect_uri = Some("https://stackpit.test/web/auth/callback".into());
+        let line = admin_auth_line(&config);
+        assert!(line.contains("enabled"), "{line}");
+        assert!(!line.contains("exposed"), "{line}");
+    }
 }

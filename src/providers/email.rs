@@ -100,6 +100,15 @@ fn own_token(secret: Option<&str>) -> Option<&str> {
     secret.filter(|s| !s.trim().is_empty())
 }
 
+/// True when the integration's mail goes out on the instance's credentials.
+pub fn uses_instance_account(
+    email_cfg: &EmailConfig,
+    int_provider: Option<&str>,
+    secret: Option<&str>,
+) -> bool {
+    email_cfg.lock || int_provider == Some("smtp") || own_token(secret).is_none()
+}
+
 /// Mail on the instance's credentials always carries the instance sender.
 fn resolve_sender(
     email_cfg: &EmailConfig,
@@ -108,15 +117,13 @@ fn resolve_sender(
     int_from: Option<String>,
     int_name: Option<String>,
 ) -> (Option<String>, Option<String>) {
-    let own_credentials =
-        !email_cfg.lock && int_provider != Some("smtp") && own_token(secret).is_some();
-    if own_credentials {
+    if uses_instance_account(email_cfg, int_provider, secret) {
+        (email_cfg.from_address.clone(), email_cfg.from_name.clone())
+    } else {
         (
             int_from.or_else(|| email_cfg.from_address.clone()),
             int_name.or_else(|| email_cfg.from_name.clone()),
         )
-    } else {
-        (email_cfg.from_address.clone(), email_cfg.from_name.clone())
     }
 }
 

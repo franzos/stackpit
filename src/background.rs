@@ -340,9 +340,17 @@ mod tests {
             )
             .await;
         }
-        crate::queries::alerts::create_digest_schedule(pool, 1, None, 3600)
+        let id = crate::queries::alerts::create_digest_schedule(pool, 1, None, 3600)
             .await
-            .unwrap()
+            .unwrap();
+        sqlx::query(crate::db::sql!(
+            "UPDATE digest_schedules SET last_sent = 0 WHERE id = ?1"
+        ))
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
     }
 
     async fn last_sent(pool: &crate::db::DbPool, id: i64) -> i64 {

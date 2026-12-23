@@ -3,15 +3,23 @@ use sqlx::Row;
 
 use crate::domain::IssueStatus;
 
+use super::retention::{pause, CHUNK_LIMIT, ROW_ID};
 use super::types::{EventFilter, IssueFilter};
 
 use crate::db::DbPool;
 
-/// Per-chunk row cap; keeps each delete transaction short so the ingest writer can interleave.
-const CHUNK_LIMIT: i64 = 5000;
+/// The `received_at` column default, which Postgres rounds up past the half second.
+#[cfg(feature = "sqlite")]
+const NOW_SQL: &str = "SELECT unixepoch()";
+#[cfg(not(feature = "sqlite"))]
+const NOW_SQL: &str = "SELECT EXTRACT(EPOCH FROM NOW())::BIGINT";
 
-/// Pause between chunks so a waiting writer can grab the DB write lock.
-const CHUNK_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+/// Limits a delete to events stored by `started`, so arriving events can't keep its loop going.
+fn push_received_by(qb: &mut sqlx::QueryBuilder<crate::db::Db>, started: i64) {
+    // Unary `+` keeps SQLite off `idx_events_received`, which would match nearly every row.
+    qb.push(" AND +events.received_at <= ");
+    qb.push_bind(started);
+}
 
 /// Resolve a filter down to a list of fingerprints.
 async fn fingerprints_by_filter(
@@ -25,35 +33,7 @@ async fn fingerprints_by_filter(
     );
     qb.push_bind(project_id as i64);
 
-    if let Some(ref level) = filter.level {
-        qb.push(" AND level = ");
-        qb.push_bind(level.as_str());
-    }
-    if let Some(ref status) = filter.status {
-        qb.push(" AND status = ");
-        qb.push_bind(status.as_str());
-    }
-    if let Some(ref query) = filter.query {
-        qb.push(" AND title");
-        qb.push(super::LIKE_CI);
-        qb.push_bind(super::like_contains(query));
-        qb.push(" ESCAPE '\\'");
-    }
-    if let Some(ref item_type) = filter.item_type {
-        qb.push(" AND item_type = ");
-        qb.push_bind(item_type.as_str());
-    }
-    if let Some(ref release) = filter.release {
-        qb.push(
-            " AND EXISTS (SELECT 1 FROM events e WHERE e.fingerprint = issues.fingerprint AND e.project_id = issues.project_id AND e.release = ",
-        );
-        qb.push_bind(release.as_str());
-        qb.push(")");
-    }
-    if let Some(ts) = since {
-        qb.push(" AND last_seen >= ");
-        qb.push_bind(ts);
-    }
+    super::issues::push_issue_filter_conditions(&mut qb, project_id, filter, since);
 
     let rows = qb.build().fetch_all(pool).await?;
     Ok(rows
@@ -90,15 +70,60 @@ async fn filter_fingerprints_to_project(
     Ok(fps)
 }
 
-/// Delete events by IDs or filter; `org_id` constrains to org's projects (None = superuser only).
+/// Narrows to `project_id` and to the projects of `org_ids`, which must not be empty.
+fn push_event_scope(
+    qb: &mut sqlx::QueryBuilder<crate::db::Db>,
+    project_id: Option<u64>,
+    org_ids: Option<&[i64]>,
+) {
+    if let Some(pid) = project_id {
+        qb.push(" AND project_id = ");
+        qb.push_bind(pid as i64);
+    }
+    if let Some(org_ids) = org_ids {
+        qb.push(" AND ");
+        super::push_org_scope_predicate(qb, "project_id", org_ids);
+    }
+}
+
+/// Whether any of `ids` is an event [`bulk_delete_events`] would leave out for
+/// the same `project_id` and `org_ids`. Ids that match no event don't count.
+pub async fn any_event_outside_scope(
+    pool: &DbPool,
+    ids: &[String],
+    project_id: Option<u64>,
+    org_ids: Option<&[i64]>,
+) -> Result<bool> {
+    if org_ids.is_some_and(<[i64]>::is_empty) {
+        return Ok(!ids.is_empty());
+    }
+    for chunk in ids.chunks(500) {
+        let mut qb =
+            sqlx::QueryBuilder::<crate::db::Db>::new("SELECT 1 FROM events WHERE event_id IN (");
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(id.as_str());
+        }
+        qb.push(") AND NOT (1 = 1");
+        push_event_scope(&mut qb, project_id, org_ids);
+        qb.push(") LIMIT 1");
+        if qb.build().fetch_optional(pool).await?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Delete events by IDs or filter, within `project_id` and the projects of
+/// `org_ids`. `org_ids = None` is every org; an empty list deletes nothing.
 pub async fn bulk_delete_events(
     pool: &DbPool,
     ids: Option<&[String]>,
     filter: Option<&EventFilter>,
     project_id: Option<u64>,
-    org_id: Option<i64>,
+    org_ids: Option<&[i64]>,
 ) -> Result<u64> {
-    bulk_delete_events_chunked(pool, ids, filter, project_id, org_id, CHUNK_LIMIT).await
+    bulk_delete_events_chunked(pool, ids, filter, project_id, org_ids, CHUNK_LIMIT).await
 }
 
 async fn bulk_delete_events_chunked(
@@ -106,14 +131,12 @@ async fn bulk_delete_events_chunked(
     ids: Option<&[String]>,
     filter: Option<&EventFilter>,
     project_id: Option<u64>,
-    org_id: Option<i64>,
+    org_ids: Option<&[i64]>,
     chunk_limit: i64,
 ) -> Result<u64> {
-    // rowid (sqlite) / ctid (postgres) give a stable per-chunk ordering; see retention.rs.
-    #[cfg(feature = "sqlite")]
-    let rid = "rowid";
-    #[cfg(not(feature = "sqlite"))]
-    let rid = "ctid";
+    if org_ids.is_some_and(<[i64]>::is_empty) {
+        return Ok(0);
+    }
 
     if let Some(ids) = ids {
         if ids.is_empty() {
@@ -131,14 +154,7 @@ async fn bulk_delete_events_chunked(
                 sep.push_bind(id.as_str());
             }
             qb.push(")");
-            if let Some(oid) = org_id {
-                qb.push(" AND project_id IN (SELECT project_id FROM projects WHERE org_id = ");
-                qb.push_bind(oid);
-                qb.push(")");
-            } else if let Some(pid) = project_id {
-                qb.push(" AND project_id = ");
-                qb.push_bind(pid as i64);
-            }
+            push_event_scope(&mut qb, project_id, org_ids);
             let rows = qb.build().fetch_all(pool).await?;
             affected_fps.extend(
                 rows.into_iter()
@@ -158,19 +174,12 @@ async fn bulk_delete_events_chunked(
                 sep.push_bind(id.as_str());
             }
             qb.push(")");
-            if let Some(oid) = org_id {
-                qb.push(" AND project_id IN (SELECT project_id FROM projects WHERE org_id = ");
-                qb.push_bind(oid);
-                qb.push(")");
-            } else if let Some(pid) = project_id {
-                qb.push(" AND project_id = ");
-                qb.push_bind(pid as i64);
-            }
+            push_event_scope(&mut qb, project_id, org_ids);
             deleted += qb.build().execute(&mut *tx).await?.rows_affected();
             tx.commit().await?;
 
             if i + 1 < id_chunks.len() {
-                tokio::time::sleep(CHUNK_PAUSE).await;
+                pause().await;
             }
         }
 
@@ -180,119 +189,23 @@ async fn bulk_delete_events_chunked(
 
         Ok(deleted)
     } else if let Some(filter) = filter {
-        let mut f = EventFilter {
-            level: filter.level.clone(),
-            project_id: filter.project_id.or(project_id),
-            query: filter.query.clone(),
-            sort: None,
-            item_type: filter.item_type.clone(),
-            trace_id: filter.trace_id.clone(),
-            since_ts: filter.since_ts,
+        let filter = EventFilter {
+            project_id: project_id.or(filter.project_id),
+            ..filter.clone()
         };
-        if f.project_id.is_none() {
-            f.project_id = project_id;
-        }
 
-        // Build filter conditions once, apply to both SELECT and DELETE.
-        macro_rules! push_filter {
-            ($qb:ident, $f:ident) => {{
-                #[allow(unused_assignments)]
-                let mut first = true;
-                macro_rules! push_sep {
-                    () => {
-                        if first {
-                            $qb.push(" WHERE ");
-                            #[allow(unused_assignments)]
-                            {
-                                first = false;
-                            }
-                        } else {
-                            $qb.push(" AND ");
-                        }
-                    };
-                }
-                if let Some(ref level) = $f.level {
-                    push_sep!();
-                    $qb.push("level = ");
-                    $qb.push_bind(level.clone());
-                }
-                if let Some(pid) = $f.project_id {
-                    push_sep!();
-                    $qb.push("project_id = ");
-                    $qb.push_bind(pid as i64);
-                }
-                if let Some(ref query) = $f.query {
-                    push_sep!();
-                    // Same widening as the list page, so "delete all matching"
-                    // deletes exactly the rows the reader was shown.
-                    let as_trace = super::trace_id_candidate(query);
-                    if as_trace.is_some() {
-                        $qb.push("(");
-                    }
-                    $qb.push("title");
-                    $qb.push(super::LIKE_CI);
-                    $qb.push_bind(super::like_contains(query));
-                    $qb.push(" ESCAPE '\\'");
-                    if let Some(ref trace_id) = as_trace {
-                        $qb.push(" OR ");
-                        super::push_trace_id_predicate(&mut $qb, "trace_id", trace_id);
-                        $qb.push(")");
-                    }
-                }
-                if let Some(ref trace_id) = $f.trace_id {
-                    push_sep!();
-                    super::push_trace_id_predicate(&mut $qb, "trace_id", trace_id);
-                }
-                if let Some(ref item_type) = $f.item_type {
-                    push_sep!();
-                    $qb.push("item_type = ");
-                    $qb.push_bind(item_type.clone());
-                }
-                if let Some(since_ts) = $f.since_ts {
-                    push_sep!();
-                    $qb.push("timestamp >= ");
-                    $qb.push_bind(since_ts);
-                }
-            }};
-        }
-
-        // Refuse to delete everything when no constraints apply at all. A time
-        // window alone does not count: `since_ts` of 0 selects every row.
-        if f.level.is_none()
-            && f.project_id.is_none()
-            && f.query.is_none()
-            && f.item_type.is_none()
-            && f.trace_id.is_none()
-            && org_id.is_none()
-        {
+        if filter.is_unfiltered() && org_ids.is_none() {
             return Ok(0);
         }
 
-        // Tracks whether push_filter emitted WHERE/AND, to pick the right connector for org constraint.
-        let has_field_filter = f.level.is_some()
-            || f.project_id.is_some()
-            || f.query.is_some()
-            || f.item_type.is_some()
-            || f.trace_id.is_some()
-            || f.since_ts.is_some();
+        let started: i64 = sqlx::query_scalar(NOW_SQL).fetch_one(pool).await?;
 
         // Collect distinct issue keys that will be affected before deleting.
         let mut sel_qb = sqlx::QueryBuilder::<crate::db::Db>::new(
             "SELECT DISTINCT project_id, fingerprint FROM events",
         );
-        push_filter!(sel_qb, f);
-        if let Some(oid) = org_id {
-            if f.project_id.is_none() {
-                if has_field_filter {
-                    sel_qb.push(" AND ");
-                } else {
-                    sel_qb.push(" WHERE ");
-                }
-                sel_qb.push("project_id IN (SELECT project_id FROM projects WHERE org_id = ");
-                sel_qb.push_bind(oid);
-                sel_qb.push(")");
-            }
-        }
+        super::events::push_event_filter_conditions(&mut sel_qb, &filter, org_ids);
+        push_received_by(&mut sel_qb, started);
         let affected_fps: Vec<(i64, String)> = sel_qb
             .build()
             .fetch_all(pool)
@@ -309,22 +222,11 @@ async fn bulk_delete_events_chunked(
         loop {
             let mut tx = pool.begin().await?;
             let mut qb = sqlx::QueryBuilder::<crate::db::Db>::new(format!(
-                "DELETE FROM events WHERE {rid} IN (SELECT {rid} FROM events"
+                "DELETE FROM events WHERE {ROW_ID} IN (SELECT {ROW_ID} FROM events"
             ));
-            push_filter!(qb, f);
-            if let Some(oid) = org_id {
-                if f.project_id.is_none() {
-                    if has_field_filter {
-                        qb.push(" AND ");
-                    } else {
-                        qb.push(" WHERE ");
-                    }
-                    qb.push("project_id IN (SELECT project_id FROM projects WHERE org_id = ");
-                    qb.push_bind(oid);
-                    qb.push(")");
-                }
-            }
-            qb.push(format!(" ORDER BY {rid} LIMIT "));
+            super::events::push_event_filter_conditions(&mut qb, &filter, org_ids);
+            push_received_by(&mut qb, started);
+            qb.push(" LIMIT ");
             qb.push_bind(chunk_limit);
             qb.push(")");
 
@@ -335,7 +237,7 @@ async fn bulk_delete_events_chunked(
             if n < chunk_limit as u64 {
                 break;
             }
-            tokio::time::sleep(CHUNK_PAUSE).await;
+            pause().await;
         }
 
         if deleted > 0 {
@@ -349,6 +251,7 @@ async fn bulk_delete_events_chunked(
 }
 
 /// Delete issues and all their events -- by fingerprints or by filter.
+/// An issue that receives events during the delete stays, with only those events.
 pub async fn bulk_delete_issues(
     pool: &DbPool,
     fingerprints: Option<&[String]>,
@@ -380,18 +283,14 @@ async fn bulk_delete_issues_chunked(
         return Ok(0);
     }
 
-    // rowid (sqlite) / ctid (postgres) give a stable per-chunk ordering; see retention.rs.
-    #[cfg(feature = "sqlite")]
-    let rid = "rowid";
-    #[cfg(not(feature = "sqlite"))]
-    let rid = "ctid";
+    let started: i64 = sqlx::query_scalar(NOW_SQL).fetch_one(pool).await?;
 
     // Event deletion is the unbounded part (one fingerprint can own hundreds of thousands of events), so delete in row-chunks, each its own short transaction, with project_id + fingerprint scoping inside every inner SELECT.
     for chunk in fps.chunks(500) {
         loop {
             let mut tx = pool.begin().await?;
             let mut qb = sqlx::QueryBuilder::<crate::db::Db>::new(format!(
-                "DELETE FROM events WHERE {rid} IN (SELECT {rid} FROM events WHERE project_id = "
+                "DELETE FROM events WHERE {ROW_ID} IN (SELECT {ROW_ID} FROM events WHERE project_id = "
             ));
             qb.push_bind(project_id as i64);
             qb.push(" AND fingerprint IN (");
@@ -400,7 +299,8 @@ async fn bulk_delete_issues_chunked(
                 sep.push_bind(fp.as_str());
             }
             qb.push(")");
-            qb.push(format!(" ORDER BY {rid} LIMIT "));
+            push_received_by(&mut qb, started);
+            qb.push(" LIMIT ");
             qb.push_bind(chunk_limit);
             qb.push(")");
 
@@ -410,41 +310,16 @@ async fn bulk_delete_issues_chunked(
             if n < chunk_limit as u64 {
                 break;
             }
-            tokio::time::sleep(CHUNK_PAUSE).await;
+            pause().await;
         }
     }
 
-    // Metadata cleanup is bounded by the fingerprint (issue) count, so it stays a single final transaction.
+    let keys: Vec<(i64, String)> = fps.into_iter().map(|fp| (project_id as i64, fp)).collect();
     let mut tx = pool.begin().await?;
-
-    for chunk in fps.chunks(500) {
-        let mut qb = sqlx::QueryBuilder::<crate::db::Db>::new(
-            "DELETE FROM issue_tag_values WHERE project_id = ",
-        );
-        qb.push_bind(project_id as i64);
-        qb.push(" AND fingerprint IN (");
-        let mut sep = qb.separated(", ");
-        for fp in chunk {
-            sep.push_bind(fp.as_str());
-        }
-        qb.push(")");
-        qb.build().execute(&mut *tx).await?;
+    for chunk in keys.chunks(500) {
+        forget_deleted_history(&mut tx, chunk).await?;
     }
-
-    let mut deleted: u64 = 0;
-    for chunk in fps.chunks(500) {
-        let mut qb =
-            sqlx::QueryBuilder::<crate::db::Db>::new("DELETE FROM issues WHERE project_id = ");
-        qb.push_bind(project_id as i64);
-        qb.push(" AND fingerprint IN (");
-        let mut sep = qb.separated(", ");
-        for fp in chunk {
-            sep.push_bind(fp.as_str());
-        }
-        qb.push(")");
-        deleted += qb.build().execute(&mut *tx).await?.rows_affected();
-    }
-
+    let deleted = super::retention::reconcile_affected_issues(&mut tx, &keys).await?;
     tx.commit().await?;
 
     #[cfg(feature = "sqlite")]
@@ -455,6 +330,26 @@ async fn bulk_delete_issues_chunked(
     }
 
     Ok(deleted)
+}
+
+/// Resets what issues kept from their deleted events: tag counts, users and first seen.
+async fn forget_deleted_history(
+    tx: &mut sqlx::Transaction<'_, crate::db::Db>,
+    keys: &[(i64, String)],
+) -> Result<()> {
+    let mut qb = sqlx::QueryBuilder::<crate::db::Db>::new("DELETE FROM issue_tag_values WHERE ");
+    super::retention::push_pair_in_list(&mut qb, keys);
+    qb.build().execute(&mut **tx).await?;
+
+    let mut qb = sqlx::QueryBuilder::<crate::db::Db>::new(
+        "UPDATE issues SET user_hll = NULL, first_seen = COALESCE((
+            SELECT MIN(timestamp) FROM events
+            WHERE events.project_id = issues.project_id AND events.fingerprint = issues.fingerprint
+        ), first_seen) WHERE ",
+    );
+    super::retention::push_pair_in_list(&mut qb, keys);
+    qb.build().execute(&mut **tx).await?;
+    Ok(())
 }
 
 /// Bulk status update -- by fingerprints or by filter.
@@ -922,7 +817,7 @@ mod tests {
             Some(&["sec-e2".to_string()]),
             None,
             None,
-            Some(org_a),
+            Some(&[org_a]),
         )
         .await
         .unwrap();
@@ -953,7 +848,7 @@ mod tests {
             level: Some("error".to_string()),
             ..Default::default()
         };
-        let deleted = bulk_delete_events(&pool, None, Some(&filter), None, Some(org_a))
+        let deleted = bulk_delete_events(&pool, None, Some(&filter), None, Some(&[org_a]))
             .await
             .unwrap();
         assert_eq!(deleted, 1, "only org_a event deleted");
@@ -964,6 +859,28 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(count, 1, "org_b event must survive");
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_events_without_orgs_deletes_nothing() {
+        let pool = open_test_db().await;
+        insert_test_event(&pool, "e1", 1, 100, None, Some("error"), Some("A")).await;
+        let ids = ["e1".to_string()];
+        let filter = EventFilter {
+            level: Some("error".to_string()),
+            ..Default::default()
+        };
+
+        for (ids, filter) in [(Some(&ids[..]), None), (None, Some(&filter))] {
+            let deleted = bulk_delete_events(&pool, ids, filter, None, Some(&[]))
+                .await
+                .unwrap();
+            assert_eq!(deleted, 0);
+        }
+        assert_eq!(count_rows(&pool, "events").await, 1);
+        assert!(any_event_outside_scope(&pool, &ids, None, Some(&[]))
+            .await
+            .unwrap());
     }
 
     // Security: supplied fingerprints must not reach across projects.
@@ -1056,5 +973,117 @@ mod tests {
             status, "unresolved",
             "project 802 issue status must not change"
         );
+    }
+
+    #[tokio::test]
+    async fn a_delete_over_one_chunk_pauses() {
+        let pool = open_test_db().await;
+        let error_events = EventFilter {
+            project_id: Some(1),
+            ..Default::default()
+        };
+
+        bulk_insert_error_events(&pool, OVER_ONE_CHUNK, 100, "fp-bulk").await;
+        let start = std::time::Instant::now();
+        let deleted = bulk_delete_events(&pool, None, Some(&error_events), None, None)
+            .await
+            .unwrap();
+        assert_eq!(deleted as i64, OVER_ONE_CHUNK);
+        assert!(start.elapsed().as_millis() >= 100, "events");
+
+        bulk_insert_error_events(&pool, OVER_ONE_CHUNK, 100, "fp-bulk").await;
+        insert_bulk_issue(&pool, OVER_ONE_CHUNK).await;
+        let start = std::time::Instant::now();
+        bulk_delete_issues(&pool, Some(&["fp-bulk".to_string()]), None, 1, None)
+            .await
+            .unwrap();
+        assert_eq!(count_rows(&pool, "events").await, 0);
+        assert!(start.elapsed().as_millis() >= 100, "issues");
+    }
+
+    async fn insert_bulk_issue(pool: &DbPool, event_count: i64) {
+        insert_test_issue(
+            pool,
+            "fp-bulk",
+            1,
+            None,
+            Some("error"),
+            100,
+            100,
+            event_count,
+            "unresolved",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn filter_delete_ignores_events_received_after_it_started() {
+        let pool = open_test_db().await;
+        let later = chrono::Utc::now().timestamp() + 3600;
+        let events = EventFilter {
+            project_id: Some(1),
+            ..Default::default()
+        };
+        let issues = IssueFilter::default();
+
+        for by_issue in [false, true] {
+            insert_test_event(&pool, "late", 1, later, Some("fp-bulk"), None, None).await;
+            insert_bulk_issue(&pool, 2).await;
+            sqlx::query(sql!("UPDATE issues SET user_hll = ?1"))
+                .bind(vec![1u8])
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO issue_tag_values (project_id, fingerprint, tag_key, tag_value, count)
+                 VALUES (1, 'fp-bulk', 'browser', 'x', 2)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO events (event_id, item_type, project_id, public_key, timestamp, fingerprint)
+                 VALUES ('just-stored', 'event', 1, 'testkey', 100, 'fp-bulk')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            if by_issue {
+                let deleted = bulk_delete_issues(&pool, None, Some(&issues), 1, None)
+                    .await
+                    .unwrap();
+                assert_eq!(deleted, 0, "an issue that still has events stays");
+            } else {
+                bulk_delete_events(&pool, None, Some(&events), None, None)
+                    .await
+                    .unwrap();
+            }
+
+            let left: Vec<String> = sqlx::query_scalar("SELECT event_id FROM events")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(left, ["late"], "by issue: {by_issue}");
+            let (count, first_seen, users): (i64, i64, Option<Vec<u8>>) =
+                sqlx::query_as("SELECT event_count, first_seen, user_hll FROM issues")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 1, "by issue: {by_issue}");
+            let tags = count_rows(&pool, "issue_tag_values").await;
+            if by_issue {
+                assert_eq!((first_seen, users, tags), (later, None, 0));
+            } else {
+                assert_eq!((first_seen, users.is_some(), tags), (100, true, 1));
+            }
+
+            for table in ["event_payloads", "events", "issues", "issue_tag_values"] {
+                sqlx::query(crate::db::dyn_sql(&format!("DELETE FROM {table}")))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
     }
 }

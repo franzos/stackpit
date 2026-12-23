@@ -37,6 +37,7 @@ pub(crate) fn count_metric_rows(payload: &[u8]) -> usize {
 /// when the bucket includes its own timestamp.
 pub fn parse_metric_payload(payload: &[u8]) -> Vec<MetricRow> {
     let mut rows = parse_metric_rows(payload);
+    rows.retain(|r| r.2.is_finite());
     for (mri, metric_type, ..) in &mut rows {
         *mri = clean_text(mri);
         *metric_type = clean_text(metric_type);
@@ -227,6 +228,36 @@ mod tests {
 
         let compressed = zstd::encode_all(json.as_slice(), 3).unwrap();
         assert!(parse_metric_payload(&compressed).is_empty());
+    }
+
+    #[test]
+    fn non_finite_metric_rows_are_skipped() {
+        for payload in [
+            "x:nan|c",
+            "x:inf|g",
+            "x:-inf|d",
+            "x:1:nan|d",
+            "x:1e308:1e308|d",
+            r#"[{"name":"x","value":[1e308,1e308]}]"#,
+            r#"{"mri":"d:custom/x@none","value":[1e308,1e308]}"#,
+        ] {
+            assert!(
+                parse_metric_payload(payload.as_bytes()).is_empty(),
+                "{payload}"
+            );
+        }
+
+        let rows = parse_metric_payload(b"x:nan|c\ny:2|c");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].2),
+            ("counter:custom/y@none", 2.0)
+        );
+
+        let rows =
+            parse_metric_payload(br#"[{"name":"x","value":[1e308,1e308]},{"name":"y","value":2}]"#);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, 2.0);
     }
 
     #[test]

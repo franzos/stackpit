@@ -43,7 +43,7 @@ pub async fn find_by_iss_sub(pool: &DbPool, iss: &str, sub: &str) -> Result<Opti
 }
 
 /// Upsert by `(iss, sub)`. Pass `Some(addr)` only when `email_verified=true`;
-/// `None` never downgrades a stored verified email to NULL. Email is unique
+/// `None` keeps a stored email, and likewise a stored name. Email is unique
 /// when non-NULL; conflicts bubble up so the caller refuses the login.
 pub async fn upsert_from_oidc(
     pool: &DbPool,
@@ -60,7 +60,7 @@ pub async fn upsert_from_oidc(
          VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT (iss, sub) DO UPDATE SET \
              email = COALESCE(excluded.email, users.email), \
-             name = excluded.name, \
+             name = COALESCE(excluded.name, users.name), \
              last_seen = excluded.last_seen"
     ))
     .bind(iss)
@@ -214,6 +214,19 @@ mod tests {
 
         // Absent user reads as None, not an error.
         assert_eq!(get_preferred_language(&pool, 999_999).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn name_survives_an_upsert_without_one() {
+        let pool = crate::db::open_test_pool().await;
+        let upsert = |name| upsert_from_oidc(&pool, "https://idp", "sub-name", None, name);
+
+        upsert(Some("Alice")).await.unwrap();
+        assert_eq!(upsert(None).await.unwrap().name.as_deref(), Some("Alice"));
+        assert_eq!(
+            upsert(Some("Alice B")).await.unwrap().name.as_deref(),
+            Some("Alice B")
+        );
     }
 
     #[tokio::test]

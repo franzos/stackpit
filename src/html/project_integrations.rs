@@ -2,32 +2,81 @@ use askama::Template;
 use axum::extract::{Form, Path, State};
 use serde::Deserialize;
 
+use crate::domain::IntegrationKind;
 use crate::extractors::ProjectPath;
 use crate::html::chrome::PageChrome;
 use crate::html::flash::{self, Flash};
+use crate::html::integrations::{bare_address, recipient_refusal};
 use crate::html::render_template;
 use crate::html::utils::{self, Chrome};
-use crate::orgs::extractor::{require_project_owner, require_project_scope, ActiveOrg};
+use crate::orgs::extractor::{
+    require_project_owner, require_project_scope, ActiveOrg, ProjectScope,
+};
 use crate::queries;
 use crate::queries::types::{Integration, ProjectIntegration};
 use crate::queries::ProjectNavCounts;
 use crate::server::AppState;
 
-/// Build the per-project recipient config JSON, validating a non-empty value is
-/// a real email address. Returns `Err(flash_key)` on an invalid address so the
-/// caller can surface it rather than store junk that only fails at send time.
-fn recipient_config(to_address: Option<String>) -> Result<Option<String>, &'static str> {
-    match to_address
+/// Builds the per-project recipient config; `Err` carries the message to render.
+async fn recipient_config(
+    state: &AppState,
+    chrome: &PageChrome,
+    scope: &ProjectScope,
+    project_id: u64,
+    integration_id: i64,
+    to_address: Option<String>,
+) -> Result<Option<String>, Flash> {
+    let Some(to) = to_address
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(addr) if !email_address::EmailAddress::is_valid(addr) => {
-            Err("flash-invalid-to-address")
+    else {
+        return Ok(None);
+    };
+    let stored = queries::integrations::get_project_integration(
+        &state.pool,
+        project_id as i64,
+        integration_id,
+    )
+    .await
+    .map_err(|e| chrome.flash_err(e))?
+    .and_then(|pi| pi.to_address());
+    if stored.as_deref() != Some(to) {
+        if bare_address(to).is_none() {
+            return Err(chrome.flash_of(flash::INVALID_TO_ADDRESS));
         }
-        Some(addr) => Ok(Some(serde_json::json!({ "to": addr }).to_string())),
-        None => Ok(None),
+        let integration =
+            queries::integrations::get_integration(&state.pool, integration_id, Some(scope.org_id))
+                .await
+                .map_err(|e| chrome.flash_err(e))?
+                .ok_or_else(|| chrome.flash_of(flash::INTEGRATION_NOT_FOUND))?;
+        if integration.kind == IntegrationKind::Email {
+            // Same resolution as delivery: a secret that won't decrypt falls back to the instance's.
+            let secret = match (&integration.secret, integration.encrypted, &state.encryptor) {
+                (Some(s), true, Some(enc)) => enc.decrypt(s),
+                (Some(s), false, _) => Some(s.clone()),
+                _ => None,
+            };
+            let provider = integration
+                .config
+                .as_deref()
+                .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+                .and_then(|v| v.get("provider").and_then(|p| p.as_str()).map(String::from));
+            if let Some(msg) = recipient_refusal(
+                state,
+                chrome,
+                scope,
+                provider.as_deref(),
+                secret.as_deref(),
+                to,
+            )
+            .await
+            {
+                return Err(msg);
+            }
+        }
     }
+    Ok(Some(serde_json::json!({ "to": to }).to_string()))
 }
 
 #[derive(Template)]
@@ -123,18 +172,18 @@ pub async fn activate(
             .await;
         }
     }
-    let config = match recipient_config(form.to_address) {
+    let config = match recipient_config(
+        &state,
+        &chrome,
+        &scope,
+        project_id,
+        form.integration_id,
+        form.to_address,
+    )
+    .await
+    {
         Ok(c) => c,
-        Err(key) => {
-            return render_page(
-                &state,
-                project_id,
-                Some(Flash::err(chrome.t(key))),
-                &chrome,
-                scope.org_id,
-            )
-            .await
-        }
+        Err(msg) => return render_page(&state, project_id, Some(msg), &chrome, scope.org_id).await,
     };
 
     let s = state.clone();
@@ -190,56 +239,60 @@ pub async fn update(
     // Editing routing is configuration, so grace doesn't cover it. Resolved the
     // same way `test` does — `id` is the project_integrations row, not the
     // integration, so the kind has to come off the joined list.
-    match queries::integrations::list_project_integrations(&state.pool, project_id).await {
-        Ok(pis) => match pis.into_iter().find(|p| p.id == id) {
-            Some(pi) => {
-                if !crate::commercial::providers::may_configure(&state.license, pi.integration_kind)
-                {
+    let integration_id =
+        match queries::integrations::list_project_integrations(&state.pool, project_id).await {
+            Ok(pis) => match pis.into_iter().find(|p| p.id == id) {
+                Some(pi) => {
+                    if !crate::commercial::providers::may_configure(
+                        &state.license,
+                        pi.integration_kind,
+                    ) {
+                        return render_page(
+                            &state,
+                            project_id,
+                            Some(chrome.flash_of(flash::INTEGRATION_LICENSE_REQUIRED)),
+                            &chrome,
+                            scope.org_id,
+                        )
+                        .await;
+                    }
+                    pi.integration_id
+                }
+                None => {
                     return render_page(
                         &state,
                         project_id,
-                        Some(chrome.flash_of(flash::INTEGRATION_LICENSE_REQUIRED)),
+                        Some(chrome.flash_of(flash::INTEGRATION_NOT_FOUND)),
                         &chrome,
                         scope.org_id,
                     )
                     .await;
                 }
-            }
-            None => {
+            },
+            Err(e) => {
                 return render_page(
                     &state,
                     project_id,
-                    Some(chrome.flash_of(flash::INTEGRATION_NOT_FOUND)),
+                    Some(chrome.flash_err(e)),
                     &chrome,
                     scope.org_id,
                 )
                 .await;
             }
-        },
-        Err(e) => {
-            return render_page(
-                &state,
-                project_id,
-                Some(chrome.flash_err(e)),
-                &chrome,
-                scope.org_id,
-            )
-            .await;
-        }
-    }
+        };
 
-    let config = match recipient_config(form.to_address) {
+    let config = match recipient_config(
+        &state,
+        &chrome,
+        &scope,
+        project_id,
+        integration_id,
+        form.to_address,
+    )
+    .await
+    {
         Ok(c) => c,
-        Err(key) => {
-            return render_page(
-                &state,
-                project_id,
-                Some(Flash::err(chrome.t(key))),
-                &chrome,
-                scope.org_id,
-            )
-            .await
-        }
+        Err(msg) => return render_page(&state, project_id, Some(msg), &chrome, scope.org_id).await,
     };
 
     let msg = match queries::integrations::update_project_integration(

@@ -1,8 +1,9 @@
 use crate::ingest::auth;
 use crate::ingest::auth::SentryAuth;
-use crate::ingest::models::{ItemType, StorableAttachment, StorableEvent};
-use crate::ingest::parse_metric::{count_metric_rows, MAX_METRIC_ENTRIES};
-use crate::ingest::text::{clean_text, strip_nul};
+use crate::ingest::models::{ItemType, StorableAttachment, StorableEvent, MAX_TAGS_PER_EVENT};
+use crate::ingest::parse_metric::count_metric_rows;
+use crate::ingest::parse_span::MAX_OP_CHARS;
+use crate::ingest::text::{clean_text, clean_text_max};
 use anyhow::{bail, Result};
 use serde_json::Value;
 
@@ -21,6 +22,10 @@ pub struct ParsedEnvelope {
 /// Sentry SDKs can send hundreds of spans per envelope, so we allow up to 500.
 const MAX_ENVELOPE_ITEMS: usize = 500;
 
+/// Cap on the log, metric, embedded span and session bucket rows one envelope
+/// yields; a small compressed body can otherwise expand into millions.
+const MAX_ENVELOPE_ROWS: usize = 10_000;
+
 /// Cumulative cap across all accepted item payloads in one envelope. Bounds
 /// decompression amplification even if an operator raises `max_body_size`
 /// above the per-item large limit. A few large items' worth of headroom.
@@ -33,10 +38,30 @@ const MAX_SESSION_AGGREGATES: usize = 100;
 /// `sessions` item can open.
 const MAX_SESSION_SECS_IN_PAST: i64 = 5 * 86_400;
 /// Ceiling on a transaction duration (about 31 years), same reason.
-const MAX_DURATION_MS: i64 = 1_000_000_000_000;
+pub(crate) const MAX_DURATION_MS: i64 = 1_000_000_000_000;
+
+/// Relay's minimum clock drift; anything shorter is mostly transit time.
+const MIN_CLOCK_DRIFT_SECS: i64 = 55 * 60;
 
 fn clamp_duration_ms(ms: f64) -> i64 {
     (ms.round() as i64).clamp(-MAX_DURATION_MS, MAX_DURATION_MS)
+}
+
+/// Truncate `items` to `room` and return how many are left.
+fn cap_rows<T>(items: Option<&mut Vec<T>>, room: usize) -> usize {
+    let Some(items) = items else {
+        return 0;
+    };
+    if items.len() > room {
+        tracing::warn!(
+            "envelope rows exceed cap ({MAX_ENVELOPE_ROWS}), dropping {} of {}",
+            items.len() - room,
+            items.len()
+        );
+        items.truncate(room);
+        items.shrink_to_fit();
+    }
+    items.len()
 }
 
 /// Parse a Sentry envelope. Wire format: `header\n(item_header\npayload\n)*`.
@@ -53,33 +78,31 @@ pub fn parse(body: &[u8], project_id: u64, auth: &SentryAuth) -> Result<ParsedEn
     let first_nl = memchr::memchr(b'\n', body).unwrap_or(body.len());
     let header_bytes = &body[..first_nl];
 
-    if !header_bytes.is_empty() {
-        if let Ok(header) = serde_json::from_slice::<Value>(header_bytes) {
-            // Some SDKs embed the DSN in the envelope header
-            if let Some(dsn) = header.get("dsn").and_then(|v| v.as_str()) {
-                if let Some((dsn_auth, dsn_project)) = auth::extract_from_dsn(dsn) {
-                    result.auth = Some(dsn_auth);
-                    result.project_id = Some(dsn_project);
-                }
-            }
-            // Envelope-level event_id, needed to associate attachments later.
-            result.envelope_event_id = header
-                .get("event_id")
-                .and_then(|v| v.as_str())
-                .and_then(crate::ingest::ids::sanitize_id);
+    let Ok(header) = serde_json::from_slice::<Value>(header_bytes) else {
+        bail!("envelope header is not JSON");
+    };
+    // Some SDKs embed the DSN in the envelope header
+    if let Some(dsn) = header.get("dsn").and_then(|v| v.as_str()) {
+        if let Some((dsn_auth, dsn_project)) = auth::extract_from_dsn(dsn) {
+            result.auth = Some(dsn_auth);
+            result.project_id = Some(dsn_project);
+        }
+    }
+    // Envelope-level event_id, needed to associate attachments later.
+    result.envelope_event_id = header
+        .get("event_id")
+        .and_then(|v| v.as_str())
+        .and_then(crate::ingest::ids::sanitize_id);
 
-            // Clock drift correction: compare sent_at to server receive time.
-            // SDKs send ISO 8601 timestamps like "2025-03-07T12:00:00Z".
-            if let Some(sent_at_str) = header.get("sent_at").and_then(|v| v.as_str()) {
-                if let Ok(sent_at) = chrono::DateTime::parse_from_rfc3339(sent_at_str) {
-                    let now = chrono::Utc::now().timestamp();
-                    let drift = now - sent_at.timestamp();
-                    // Only correct if drift is within a reasonable range (±24h).
-                    // Larger drifts likely indicate a bogus sent_at.
-                    if drift.abs() <= 86400 {
-                        result.clock_drift_secs = drift;
-                    }
-                }
+    // Clock drift correction: compare sent_at to server receive time.
+    // SDKs send ISO 8601 timestamps like "2025-03-07T12:00:00Z".
+    if let Some(sent_at_str) = header.get("sent_at").and_then(|v| v.as_str()) {
+        if let Ok(sent_at) = chrono::DateTime::parse_from_rfc3339(sent_at_str) {
+            let now = chrono::Utc::now().timestamp();
+            let drift = now - sent_at.timestamp();
+            // Drifts over 24h likely indicate a bogus sent_at.
+            if (MIN_CLOCK_DRIFT_SECS..=86_400).contains(&drift.abs()) {
+                result.clock_drift_secs = drift;
             }
         }
     }
@@ -99,7 +122,7 @@ pub fn parse(body: &[u8], project_id: u64, auth: &SentryAuth) -> Result<ParsedEn
 
     let mut item_count: usize = 0;
     let mut total_payload_bytes: usize = 0;
-    let mut metric_rows: usize = 0;
+    let mut rows: usize = 0;
 
     while pos < body.len() {
         if item_count >= MAX_ENVELOPE_ITEMS {
@@ -204,15 +227,15 @@ pub fn parse(body: &[u8], project_id: u64, auth: &SentryAuth) -> Result<ParsedEn
         }
 
         if item_type == ItemType::Metric {
-            let rows = count_metric_rows(payload_bytes);
-            if metric_rows + rows > MAX_METRIC_ENTRIES {
+            let metric_rows = count_metric_rows(payload_bytes);
+            if rows + metric_rows > MAX_ENVELOPE_ROWS {
                 tracing::warn!(
-                    "envelope metric rows exceed cap ({} > {MAX_METRIC_ENTRIES}), skipping item",
-                    metric_rows + rows
+                    "envelope rows exceed cap ({} > {MAX_ENVELOPE_ROWS}), skipping metric item",
+                    rows + metric_rows
                 );
                 continue;
             }
-            metric_rows += rows;
+            rows += metric_rows;
         }
 
         item_count += 1;
@@ -241,6 +264,10 @@ pub fn parse(body: &[u8], project_id: u64, auth: &SentryAuth) -> Result<ParsedEn
             &mut event,
             result.clock_drift_secs,
         );
+
+        rows += cap_rows(event.log_entries.as_mut(), MAX_ENVELOPE_ROWS - rows);
+        rows += cap_rows(event.embedded_spans.as_mut(), MAX_ENVELOPE_ROWS - rows);
+        rows += cap_rows(Some(&mut event.session_buckets), MAX_ENVELOPE_ROWS - rows);
 
         // UserReport's event_id refers to the parent event; give it its own UUID.
         if item_type == ItemType::UserReport {
@@ -355,14 +382,11 @@ fn user_identifier_from(
     username: Option<&Value>,
     ip_address: Option<&Value>,
 ) -> Option<String> {
-    id.and_then(|v| {
-        v.as_str()
-            .map(String::from)
-            .or_else(|| v.as_u64().map(|n| n.to_string()))
-    })
-    .or_else(|| email.and_then(|v| v.as_str()).map(String::from))
-    .or_else(|| username.and_then(|v| v.as_str()).map(String::from))
-    .or_else(|| ip_address.and_then(|v| v.as_str()).map(String::from))
+    str_field(id)
+        .or_else(|| id.and_then(Value::as_u64).map(|n| n.to_string()))
+        .or_else(|| str_field(email))
+        .or_else(|| str_field(username))
+        .or_else(|| str_field(ip_address))
 }
 
 fn str_field(v: Option<&Value>) -> Option<String> {
@@ -540,7 +564,8 @@ fn extract_fields_full(
         .map(|s| {
             s.parse::<crate::ingest::models::Level>()
                 .unwrap_or(crate::ingest::models::Level::Unknown)
-        });
+        })
+        .or((*item_type == ItemType::Event).then_some(crate::ingest::models::Level::Error));
     event.platform = str_field(json.get("platform"));
     event.release = str_field(json.get("release"));
     event.environment = str_field(json.get("environment"));
@@ -651,13 +676,11 @@ fn shift_span_start(fields: &mut crate::ingest::parse_span::SpanFields, drift: i
 /// `contexts.trace.op` and `contexts.trace.status` of an event payload.
 pub(crate) fn trace_op_and_status(json: &Value) -> (Option<String>, Option<String>) {
     let trace = json.get("contexts").and_then(|c| c.get("trace"));
-    let field = |key: &str| {
-        trace
-            .and_then(|t| t.get(key))
-            .and_then(Value::as_str)
-            .map(strip_nul)
-    };
-    (field("op"), field("status"))
+    let op = trace
+        .and_then(|t| t.get("op"))
+        .and_then(Value::as_str)
+        .map(|s| clean_text_max(s, MAX_OP_CHARS));
+    (op, str_field(trace.and_then(|t| t.get("status"))))
 }
 
 /// Pull trace_id, span ids, start, duration, and trace op/status off a transaction
@@ -679,12 +702,10 @@ fn extract_transaction_perf(json: &Value, event: &mut StorableEvent, drift: i64)
         .and_then(crate::ingest::ids::sanitize_id);
     let start = json
         .get("start_timestamp")
-        .and_then(crate::ingest::parse_span::timestamp_secs)
-        .filter(|f| f.is_finite());
+        .and_then(crate::ingest::parse_span::timestamp_secs);
     let end = json
         .get("timestamp")
-        .and_then(crate::ingest::parse_span::timestamp_secs)
-        .filter(|f| f.is_finite());
+        .and_then(crate::ingest::parse_span::timestamp_secs);
 
     event.start_ms = start.map(|s| ((s * 1000.0).round() as i64).saturating_add(drift * 1000));
 
@@ -724,13 +745,17 @@ fn extract_session_bucket(json: &Value, event: &mut StorableEvent, drift: i64, r
     let did = json.get("did").and_then(|v| v.as_str()).map(String::from);
 
     let (mut crashed, mut errored, mut abnormal) = (0u64, 0u64, 0u64);
-    if status == "crashed" {
-        crashed = 1;
-    } else if status == "abnormal" {
-        abnormal = 1;
-    } else if status != "ok" && (errors > 0 || status == "errored") {
-        // Counted on the update that ends the session; `errors` is cumulative.
-        errored = 1;
+    match status {
+        "crashed" => crashed = 1,
+        "abnormal" => abnormal = 1,
+        // `errors` is cumulative and browsers never send a final update, so count at the first error.
+        _ => {
+            errored = u64::from(
+                !matches!(status, "ok" | "exited")
+                    || (init && errors > 0)
+                    || (status == "ok" && errors == 1),
+            );
+        }
     }
     // total counts the session only on its init update, avoiding double-counting
     // per-update heartbeats while still letting the terminal crash/abnormal
@@ -814,7 +839,8 @@ fn extract_session_aggregates(json: &Value, event: &mut StorableEvent, drift: i6
 }
 
 /// Tags from Sentry arrive as either `[["key", "value"], ...]` or
-/// `{"key": "value", ...}`; both shapes occur in the wild.
+/// `{"key": "value", ...}`; both shapes occur in the wild. Capped at
+/// [`MAX_TAGS_PER_EVENT`].
 fn extract_tags(tags: Option<&Value>) -> Vec<(String, String)> {
     let Some(tags) = tags else {
         return Vec::new();
@@ -824,6 +850,9 @@ fn extract_tags(tags: Option<&Value>) -> Vec<(String, String)> {
     match tags {
         Value::Array(arr) => {
             for pair in arr {
+                if result.len() == MAX_TAGS_PER_EVENT {
+                    break;
+                }
                 if let Some(inner) = pair.as_array() {
                     if inner.len() == 2 {
                         let key = clean_text(inner[0].as_str().unwrap_or(""));
@@ -837,6 +866,9 @@ fn extract_tags(tags: Option<&Value>) -> Vec<(String, String)> {
         }
         Value::Object(map) => {
             for (key, val) in map {
+                if result.len() == MAX_TAGS_PER_EVENT {
+                    break;
+                }
                 let key = clean_text(key);
                 if key.is_empty() {
                     continue;
@@ -1282,6 +1314,91 @@ mod tests {
     }
 
     #[test]
+    fn envelope_rows_share_one_cap() {
+        let logs = |n: usize| {
+            let items = vec![serde_json::json!({"body": "x"}); n];
+            serde_json::json!({ "items": items }).to_string()
+        };
+        let spans = |n: usize| {
+            let spans: Vec<Value> = (0..n)
+                .map(|i| serde_json::json!({"span_id": format!("{i:016x}")}))
+                .collect();
+            serde_json::json!({"transaction": "/t", "spans": spans}).to_string()
+        };
+        let sessions = |n: usize| {
+            let aggregates = vec![serde_json::json!({"started": ago(DAY).0, "exited": 1}); n];
+            serde_json::json!({ "aggregates": aggregates }).to_string()
+        };
+        let metrics = |n: usize| "m:1|c\n".repeat(n);
+
+        let mut body = b"{}\n".to_vec();
+        for (item_type, payload) in [
+            ("log", logs(9_000)),
+            ("transaction", spans(900)),
+            ("sessions", sessions(50)),
+            ("statsd", metrics(51)),
+            ("statsd", metrics(20)),
+            ("sessions", sessions(50)),
+            ("transaction", spans(5)),
+            ("log", logs(5)),
+            ("sessions", sessions(5)),
+            ("statsd", metrics(1)),
+            ("event", r#"{"message":"last"}"#.to_string()),
+        ] {
+            let header = serde_json::json!({"type": item_type, "length": payload.len()});
+            body.extend_from_slice(format!("{header}\n{payload}\n").as_bytes());
+        }
+
+        let events = parse(&body, 1, &test_auth()).unwrap().events;
+        let kept: Vec<(ItemType, usize)> = events
+            .iter()
+            .map(|e| {
+                let rows = e.log_entries.as_ref().map_or(0, Vec::len)
+                    + e.embedded_spans.as_ref().map_or(0, Vec::len)
+                    + e.session_buckets.len();
+                (e.item_type, rows)
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (ItemType::Log, 9_000),
+                (ItemType::Transaction, 900),
+                (ItemType::Sessions, 50),
+                (ItemType::Metric, 0),
+                (ItemType::Sessions, 30),
+                (ItemType::Transaction, 0),
+                (ItemType::Log, 0),
+                (ItemType::Sessions, 0),
+                (ItemType::Event, 0),
+            ]
+        );
+        assert_eq!(count_metric_rows(&events[3].payload), 20);
+        assert_eq!(events[8].title.as_deref(), Some("last"));
+        assert_eq!(events[6].log_entries.as_ref().map(Vec::capacity), Some(0));
+    }
+
+    #[test]
+    fn tags_and_user_are_capped_at_parse() {
+        let long = "x".repeat(5000);
+        let pairs: Vec<Value> = (0..MAX_TAGS_PER_EVENT + 50)
+            .map(|i| serde_json::json!([format!("k{i}"), "v"]))
+            .collect();
+        let map: serde_json::Map<String, Value> = (0..MAX_TAGS_PER_EVENT + 50)
+            .map(|i| (format!("k{i}"), Value::from("v")))
+            .collect();
+        for tags in [Value::Array(pairs), Value::Object(map)] {
+            for key in ["id", "email", "username", "ip_address"] {
+                let payload = serde_json::json!({"tags": tags, "user": {key: long}});
+                for ev in envelope_of(&[("event", &payload), ("profile", &payload)]).events {
+                    assert_eq!(ev.tags.len(), MAX_TAGS_PER_EVENT);
+                    assert_capped(key, ev.user_identifier.as_deref(), "x");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parse_empty_body_items_skipped() {
         // Two newlines in a row: empty payload, should be skipped.
         let body = b"{}\n{\"type\":\"event\"}\n\n";
@@ -1713,7 +1830,7 @@ mod tests {
             "measurements":{"duration":{"value":9e18,"unit":"millisecond"}}}"#;
         assert_eq!(extract_txn(payload).duration_ms, Some(MAX_DURATION_MS));
         let payload = r#"{"type":"transaction","transaction":"/api/health",
-            "start_timestamp":-1e300,"timestamp":1e300}"#;
+            "start_timestamp":-9e10,"timestamp":9e10}"#;
         assert_eq!(extract_txn(payload).duration_ms, Some(MAX_DURATION_MS));
     }
 
@@ -2054,6 +2171,27 @@ mod tests {
     }
 
     #[test]
+    fn clock_drift_under_55_minutes_is_ignored() {
+        for (minutes, corrected) in [(0, false), (54, false), (56, true)] {
+            for sign in [1, -1] {
+                let secs = sign * minutes * 60;
+                let sent_at = (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339();
+                let body = format!(
+                    "{{\"sent_at\":\"{sent_at}\"}}\n{{\"type\":\"event\"}}\n{{\"timestamp\":1780000000}}\n"
+                );
+                let result = parse(body.as_bytes(), 1, &test_auth()).unwrap();
+                let drift = result.clock_drift_secs;
+                if corrected {
+                    assert!((secs..=secs + 5).contains(&drift), "{secs}: {drift}");
+                } else {
+                    assert_eq!(drift, 0, "{secs}");
+                }
+                assert_eq!(result.events[0].timestamp, 1_780_000_000 + drift);
+            }
+        }
+    }
+
+    #[test]
     fn drift_overflow_saturates() {
         let sent_at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
         let body = format!(
@@ -2239,6 +2377,65 @@ mod tests {
         assert_eq!(event.fingerprint, expected.fingerprint);
     }
 
+    fn fingerprint_and_title(body: &str) -> (Option<String>, Option<String>) {
+        let event = parse_store_body(body.as_bytes(), 1, &test_auth()).unwrap();
+        (event.fingerprint, event.title)
+    }
+
+    #[test]
+    fn bare_array_exception_groups_and_titles() {
+        let bare = fingerprint_and_title(
+            r#"{"exception":[{"type":"*errors.errorString","value":"inner"},{"type":"*fmt.wrapError","value":"boom"}]}"#,
+        );
+        assert_eq!(bare.1.as_deref(), Some("*fmt.wrapError: boom"));
+        let wrapped = fingerprint_and_title(
+            r#"{"exception":{"values":[{"type":"*fmt.wrapError","value":"boom"}]}}"#,
+        );
+        assert_eq!(bare, wrapped);
+    }
+
+    #[test]
+    fn single_object_exception_is_read() {
+        let single = fingerprint_and_title(r#"{"exception":{"type":"TypeError","value":"boom"}}"#);
+        assert_eq!(single.1.as_deref(), Some("TypeError: boom"));
+        let wrapped = fingerprint_and_title(
+            r#"{"exception":{"values":[{"type":"TypeError","value":"boom"}]}}"#,
+        );
+        assert_eq!(single, wrapped);
+
+        for empty in ["{}", "[]", "null", r#""text""#, r#"{"values":null}"#] {
+            let (_, title) =
+                fingerprint_and_title(&format!(r#"{{"exception":{empty},"message":"hello"}}"#));
+            assert_eq!(title.as_deref(), Some("hello"), "exception={empty}");
+        }
+    }
+
+    #[test]
+    fn missing_event_level_is_error() {
+        use crate::ingest::models::Level;
+        for (item_type, payload, expected) in [
+            ("event", r#"{"message":"m"}"#, Some(Level::Error)),
+            (
+                "event",
+                r#"{"message":"m","level":null}"#,
+                Some(Level::Error),
+            ),
+            (
+                "event",
+                r#"{"message":"m","level":"loud"}"#,
+                Some(Level::Unknown),
+            ),
+            (
+                "event",
+                r#"{"message":"m","level":"info"}"#,
+                Some(Level::Info),
+            ),
+            ("transaction", r#"{"transaction":"/t"}"#, None),
+        ] {
+            assert_eq!(parse_one(item_type, payload).level, expected, "{payload}");
+        }
+    }
+
     #[test]
     fn title_from_message_fallback() {
         let body = br#"{"message":"something broke"}"#;
@@ -2344,14 +2541,12 @@ mod tests {
             assert_capped(path, Some(&ev.tags[0].1), "eu");
         }
 
-        // Display-only trace context keeps its length and only loses the NUL.
         let txn_event = envelope_of(&[("transaction", &txn)]).events.remove(0);
         let op = txn_event.trace_op.unwrap();
         assert!(!op.contains('\0'));
-        assert_eq!(op.chars().count(), "http.server".len() + 5000);
-        let status = txn_event.trace_status.unwrap();
-        assert!(!status.contains('\0'));
-        assert_eq!(status.chars().count(), "ok".len() + 5000);
+        assert!(op.starts_with("http.server"));
+        assert_eq!(op.chars().count(), MAX_OP_CHARS);
+        assert_capped("trace_status", txn_event.trace_status.as_deref(), "ok");
     }
 
     #[test]

@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.4.28] - 2026-12-23
+
+### Security
+- One envelope yields at most 10,000 log, metric, span and session rows
+- Non-finite metric values and out-of-range timestamps are dropped
+- Stack trace rendering is bounded: 250 frames, 50 exceptions
+- Integrations on the instance mail account only reach org members and the From domain
+- Webhook URLs no longer appear in logs or delivery errors
+- Digests are capped at 200 per org; filter text at 1,000 characters
+- `/api/` responses carry `Cache-Control: no-store`
+
+### Added
+- Ingest accepts brotli and deflate bodies and an empty `Content-Encoding`
+- Envelopes may carry the key in the header `dsn` (tunnels)
+- `sentry-cli releases finalize` stores the release date
+- Build provenance as GitHub attestations (`gh attestation verify`)
+
+### Changed
+- Events without a level are `error`, breadcrumbs `info`; stored issues are updated
+- Clock drift under 55 minutes is not corrected
+- An envelope whose first line is not JSON returns 400
+- Updating an unknown release returns 404
+- Alert rules and digests for another org's project are refused, also for the admin token
+- Deletes finish after a disconnect and run one at a time
+- Retention keeps the tags of issues that still have events
+- Unresolvable webhook hosts are retried for 24 hours
+- Migration 037 rebuilds the issue index at startup
+
+### Fixed
+- Go and Elixir errors have a title, stack trace and grouping; affected issues regroup once
+- Bulk actions apply every filter the list shows
+- Browser sessions with a handled error count as errored
+- An oversized project rate limit no longer stops the server from starting
+- PostgreSQL: Filters page after a dropped event, pages of events with attachments, release sorting
+- Paging no longer repeats or skips tied rows; "All types" survives paging
+- Transaction throughput and issue histogram dates
+- Assigning a project moves its alert rules and digests; a re-sync leaves moved projects alone
+- `stackpit sync` incremental runs and `--max-pages`
+- Config warnings are printed at startup
+
 ## [0.4.27] - 2026-12-22
 
 ### Added

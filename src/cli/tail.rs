@@ -1,4 +1,5 @@
 use crate::queries;
+use crate::util::encoding::strip_control;
 use anyhow::Result;
 
 pub async fn run(pool: &crate::db::DbPool) -> Result<()> {
@@ -15,7 +16,7 @@ pub async fn run(pool: &crate::db::DbPool) -> Result<()> {
                 .unwrap_or_else(|| "?".to_string());
 
             let level = e.level.as_deref().unwrap_or("-");
-            let title = e.title.as_deref().unwrap_or("-");
+            let title = strip_control(e.title.as_deref().unwrap_or("-"));
 
             println!(
                 "[{ts}] project={} type={} level={level} {title}",

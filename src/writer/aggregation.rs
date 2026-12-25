@@ -119,18 +119,16 @@ pub(super) async fn flush_aggregation_inner(
                     digest: None,
                 });
             }
-            Some(status) if status == "ignored" => {}
-            _ => {
-                // existing, not resolved: candidate for threshold alerts (post-TX)
-                threshold_candidates.push(ThresholdCandidate {
-                    fingerprint: fingerprint.clone(),
-                    project_id: delta.project_id,
-                    title: delta.title.clone(),
-                    level: delta.level.map(|l| l.to_string()),
-                    environments: delta.environments.iter().cloned().collect(),
-                });
-            }
+            Some(status) if status == "ignored" => continue,
+            Some(_) => {}
         }
+        threshold_candidates.push(ThresholdCandidate {
+            fingerprint: fingerprint.clone(),
+            project_id: delta.project_id,
+            title: delta.title.clone(),
+            level: delta.level.map(|l| l.to_string()),
+            environments: delta.environments.iter().cloned().collect(),
+        });
     }
 
     // Stored sketches for the issues carrying user data this flush, read in
@@ -710,6 +708,7 @@ mod tests {
             total: 1,
             crashed,
             errored: 0,
+            errored_sid: None,
             abnormal: 0,
             did: Some(did.to_string()),
             is_aggregate: false,
@@ -988,28 +987,98 @@ mod tests {
         assert_eq!(count(row.get("user_hll")), 3);
     }
 
+    async fn threshold_rule(pool: &crate::db::DbPool, threshold: i64) {
+        sqlx::query("INSERT INTO projects (project_id, org_id) VALUES (1, 1)")
+            .execute(pool)
+            .await
+            .unwrap();
+        crate::queries::alerts::create_alert_rule(
+            pool,
+            1,
+            None,
+            None,
+            "threshold",
+            Some(threshold),
+            Some(3600),
+            0,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn burst_triggers(
+        pool: &crate::db::DbPool,
+        now: i64,
+    ) -> Vec<crate::notify::NotifyTrigger> {
+        let mut acc = Accumulators::new();
+        for event_id in ["b1", "b2", "b3"] {
+            let mut e = StorableEvent::test_default(event_id);
+            e.fingerprint = Some("fp-burst".to_string());
+            e.timestamp = now;
+            insert_event(pool, &e).await.unwrap();
+            acc.accumulate(&e);
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        flush_aggregation(pool, &mut acc, Some(&tx)).await.unwrap();
+        drop(tx);
+        let mut triggers = Vec::new();
+        while let Some(event) = rx.recv().await {
+            triggers.push(event.trigger);
+        }
+        triggers
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burst_that_creates_the_issue_fires_the_threshold() {
+        use crate::notify::NotifyTrigger;
+
+        let pool = crate::db::open_test_pool().await;
+        threshold_rule(&pool, 3).await;
+
+        let triggers = burst_triggers(&pool, chrono::Utc::now().timestamp()).await;
+        assert!(
+            matches!(
+                triggers[..],
+                [
+                    NotifyTrigger::NewIssue,
+                    NotifyTrigger::ThresholdExceeded { count: 3, .. }
+                ]
+            ),
+            "{triggers:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burst_that_reopens_the_issue_fires_the_threshold() {
+        use crate::notify::NotifyTrigger;
+        use crate::queries::test_helpers::insert_test_issue;
+
+        let pool = crate::db::open_test_pool().await;
+        threshold_rule(&pool, 3).await;
+        let now = chrono::Utc::now().timestamp();
+        insert_test_issue(&pool, "fp-burst", 1, None, None, now, now, 1, "resolved").await;
+
+        let triggers = burst_triggers(&pool, now).await;
+        assert!(
+            matches!(
+                triggers[..],
+                [
+                    NotifyTrigger::Regression,
+                    NotifyTrigger::ThresholdExceeded { count: 3, .. }
+                ]
+            ),
+            "{triggers:?}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ignored_issue_fires_no_threshold_alert() {
         use crate::queries::test_helpers::insert_test_issue;
 
         let pool = crate::db::open_test_pool().await;
         let now = chrono::Utc::now().timestamp();
-        sqlx::query("INSERT INTO projects (project_id, org_id) VALUES (1, 1)")
-            .execute(&pool)
-            .await
-            .unwrap();
-        crate::queries::alerts::create_alert_rule(
-            &pool,
-            1,
-            None,
-            None,
-            "threshold",
-            Some(1),
-            Some(3600),
-            0,
-        )
-        .await
-        .unwrap();
+        threshold_rule(&pool, 1).await;
 
         let mut acc = Accumulators::new();
         for (event_id, fp, status) in [

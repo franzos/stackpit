@@ -123,10 +123,10 @@ pub(super) fn push_issue_filter_conditions(
 }
 
 /// Seeks `idx_itv_key_value` for the fingerprints carrying `key = value`.
-fn push_tag_value_filter(
+pub(super) fn push_tag_value_filter(
     qb: &mut sqlx::QueryBuilder<crate::db::Db>,
     project_id: u64,
-    key: &'static str,
+    key: &str,
     value: &str,
 ) {
     qb.push(" AND fingerprint IN (SELECT fingerprint FROM issue_tag_values WHERE project_id = ");

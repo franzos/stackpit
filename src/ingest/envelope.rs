@@ -1,5 +1,6 @@
 use crate::ingest::auth;
 use crate::ingest::auth::SentryAuth;
+use crate::ingest::fingerprint::fnv1a_64;
 use crate::ingest::models::{ItemType, StorableAttachment, StorableEvent, MAX_TAGS_PER_EVENT};
 use crate::ingest::parse_metric::count_metric_rows;
 use crate::ingest::parse_span::MAX_OP_CHARS;
@@ -100,8 +101,10 @@ pub fn parse(body: &[u8], project_id: u64, auth: &SentryAuth) -> Result<ParsedEn
         if let Ok(sent_at) = chrono::DateTime::parse_from_rfc3339(sent_at_str) {
             let now = chrono::Utc::now().timestamp();
             let drift = now - sent_at.timestamp();
-            // Drifts over 24h likely indicate a bogus sent_at.
-            if (MIN_CLOCK_DRIFT_SECS..=86_400).contains(&drift.abs()) {
+            // Drifts over 24h likely indicate a bogus sent_at. Transit never makes drift negative.
+            if (MIN_CLOCK_DRIFT_SECS..=86_400).contains(&drift)
+                || (-86_400..-MAX_SECS_IN_FUTURE).contains(&drift)
+            {
                 result.clock_drift_secs = drift;
             }
         }
@@ -570,6 +573,15 @@ fn extract_fields_full(
     event.release = str_field(json.get("release"));
     event.environment = str_field(json.get("environment"));
     event.server_name = str_field(json.get("server_name"));
+    event.from_localhost = json
+        .pointer("/request/url")
+        .and_then(Value::as_str)
+        .is_some_and(crate::config::url::is_loopback_url)
+        || json
+            .pointer("/user/ip_address")
+            .and_then(Value::as_str)
+            .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback());
     event.transaction_name = str_field(json.get("transaction"));
     event.monitor_slug = str_field(json.get("monitor_slug"));
 
@@ -748,15 +760,13 @@ fn extract_session_bucket(json: &Value, event: &mut StorableEvent, drift: i64, r
     match status {
         "crashed" => crashed = 1,
         "abnormal" => abnormal = 1,
-        // `errors` is cumulative and browsers never send a final update, so count at the first error.
-        _ => {
-            errored = u64::from(
-                !matches!(status, "ok" | "exited")
-                    || (init && errors > 0)
-                    || (status == "ok" && errors == 1),
-            );
-        }
+        _ => errored = u64::from(errors > 0 || !matches!(status, "ok" | "exited")),
     }
+    let errored_sid = json
+        .get("sid")
+        .and_then(|v| v.as_str())
+        .filter(|_| errored == 1)
+        .map(|sid| fnv1a_64(format!("{}:{sid}", event.project_id).as_bytes()));
     // total counts the session only on its init update, avoiding double-counting
     // per-update heartbeats while still letting the terminal crash/abnormal
     // update contribute to the failure counters.
@@ -785,6 +795,7 @@ fn extract_session_bucket(json: &Value, event: &mut StorableEvent, drift: i64, r
             total,
             crashed,
             errored,
+            errored_sid,
             abnormal,
             did,
             is_aggregate: false,
@@ -806,7 +817,7 @@ fn extract_session_aggregates(json: &Value, event: &mut StorableEvent, drift: i6
                 .min(MAX_SESSION_COUNT)
         };
         let exited = count("exited");
-        let errored = count("errored");
+        let errored = count("errored") + count("unhandled");
         let crashed = count("crashed");
         let abnormal = count("abnormal");
         let total = exited + errored + crashed + abnormal;
@@ -831,6 +842,7 @@ fn extract_session_aggregates(json: &Value, event: &mut StorableEvent, drift: i6
                 total,
                 crashed,
                 errored,
+                errored_sid: None,
                 abnormal,
                 did: None,
                 is_aggregate: true,
@@ -1801,10 +1813,20 @@ mod tests {
     }
 
     #[test]
-    fn session_ok_heartbeat_with_errors_is_not_errored() {
+    fn session_ok_heartbeat_with_errors_is_errored() {
         let payload = r#"{"sid":"s1","init":false,"status":"ok","errors":3,"attrs":{}}"#;
         let b = &extract_session(payload).session_buckets[0];
-        assert_eq!((b.total, b.errored, b.crashed, b.abnormal), (0, 0, 0, 0));
+        assert_eq!((b.total, b.errored, b.crashed, b.abnormal), (0, 1, 0, 0));
+    }
+
+    #[test]
+    fn aggregate_unhandled_counts_toward_total_and_errored() {
+        let (started, _) = ago(DAY);
+        let payload = format!(
+            r#"{{"aggregates":[{{"started":"{started}","exited":10,"errored":2,"unhandled":3,"crashed":1}}],"attrs":{{}}}}"#
+        );
+        let b = &extract_aggregates(&payload).session_buckets[0];
+        assert_eq!((b.total, b.errored, b.crashed, b.abnormal), (16, 5, 1, 0));
     }
 
     #[test]
@@ -2172,8 +2194,8 @@ mod tests {
 
     #[test]
     fn clock_drift_under_55_minutes_is_ignored() {
-        for (minutes, corrected) in [(0, false), (54, false), (56, true)] {
-            for sign in [1, -1] {
+        for (minutes, behind, ahead) in [(0, false, false), (54, false, true), (56, true, true)] {
+            for (sign, corrected) in [(1, behind), (-1, ahead)] {
                 let secs = sign * minutes * 60;
                 let sent_at = (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339();
                 let body = format!(
@@ -2188,6 +2210,44 @@ mod tests {
                 }
                 assert_eq!(result.events[0].timestamp, 1_780_000_000 + drift);
             }
+        }
+    }
+
+    #[test]
+    fn a_clock_ahead_keeps_log_order() {
+        let now = chrono::Utc::now();
+        let sent_at = (now + chrono::Duration::seconds(120)).to_rfc3339();
+        let entries: Vec<String> = [20, 40, 60, 80, 100, 115]
+            .iter()
+            .map(|s| format!(r#"{{"body":"{s}","timestamp":{}}}"#, now.timestamp() + s))
+            .collect();
+        let body = format!(
+            "{{\"sent_at\":\"{sent_at}\"}}\n{{\"type\":\"log\"}}\n{{\"items\":[{}]}}\n",
+            entries.join(",")
+        );
+        let result = parse(body.as_bytes(), 1, &test_auth()).unwrap();
+        let ts: Vec<i64> = result.events[0]
+            .log_entries
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|e| e.timestamp.unwrap() - now.timestamp())
+            .collect();
+        assert_eq!(ts.len(), 6);
+        assert!(ts.is_sorted_by(|a, b| a < b), "{ts:?}");
+    }
+
+    #[test]
+    fn loopback_url_or_user_ip_marks_the_event_as_localhost() {
+        for (json, want) in [
+            (r#"{"request":{"url":"http://localhost:3000/x"}}"#, true),
+            (r#"{"request":{"url":"http://[::1]/"}}"#, true),
+            (r#"{"user":{"ip_address":"127.0.0.1"}}"#, true),
+            (r#"{"request":{"url":"https://example.com/"}}"#, false),
+            (r#"{"user":{"ip_address":"10.0.0.5"}}"#, false),
+            (r#"{"user":{"ip_address":"{{auto}}"}}"#, false),
+        ] {
+            assert_eq!(parse_one("event", json).from_localhost, want, "{json}");
         }
     }
 

@@ -64,6 +64,7 @@ pub async fn run_sweep(pool: &DbPool, policy: &Resolved) -> Result<usize> {
     if let Some(d) = policy.releases {
         total += prune_releases(pool, now - i64::from(d) * 86_400).await?;
     }
+    total += trim_issue_tags(pool).await?;
 
     #[cfg(feature = "sqlite")]
     if total > 0 {
@@ -92,23 +93,16 @@ async fn server_pass(pool: &DbPool, policy: &Resolved, now: i64) -> Result<usize
             .await?;
         }
     } else {
-        let [errors, traces, rest] = item_type_predicates(SERVER_ITEM_TYPE);
+        let [errors, _, rest] = item_type_predicates(SERVER_ITEM_TYPE);
         if let Some(d) = policy.errors {
             let pred = format!("received_at < ?1 AND {errors}");
             total += delete_events_reconciled(pool, &pred, EVENTS_ORDER, Scope::Server, cutoff(d))
                 .await?;
         }
         if let Some(d) = policy.traces {
-            let pred = format!("received_at < ?1 AND {traces}");
-            total += chunked_delete(
-                pool,
-                "events",
-                &pred,
-                Some(EVENTS_ORDER),
-                Scope::Server,
-                cutoff(d),
-            )
-            .await?;
+            let (pred, order) = server_traces_pass();
+            total += chunked_delete(pool, "events", &pred, Some(order), Scope::Server, cutoff(d))
+                .await?;
         }
         if let Some(d) = policy.base {
             let pred = format!("received_at < ?1 AND {rest}");
@@ -156,26 +150,18 @@ async fn server_pass(pool: &DbPool, policy: &Resolved, now: i64) -> Result<usize
             cutoff(d),
         )
         .await?;
-        // Rollup rows have no `received_at`; `last_seen` is event time.
-        total += chunked_delete(
-            pool,
-            "transaction_metrics",
-            "last_seen < ?1",
-            None,
-            Scope::Server,
-            cutoff(d),
-        )
-        .await?;
-        // Whole hours only: the bucket holding the cutoff still has reports inside the window.
-        total += chunked_delete(
-            pool,
-            "client_report_outcomes",
-            "hour_bucket < ?1",
-            None,
-            Scope::Server,
-            cutoff(d).div_euclid(3600) * 3600,
-        )
-        .await?;
+        // Whole hours only: the bucket holding the cutoff still has data inside the window.
+        for table in ["transaction_metrics", "client_report_outcomes"] {
+            total += chunked_delete(
+                pool,
+                table,
+                HOUR_PAST,
+                None,
+                Scope::Server,
+                cutoff(d).div_euclid(3600) * 3600,
+            )
+            .await?;
+        }
     }
     if let Some(d) = policy.base {
         // `date` is a `%Y-%m-%d` string, not an epoch timestamp.
@@ -207,10 +193,30 @@ async fn server_pass(pool: &DbPool, policy: &Resolved, now: i64) -> Result<usize
     Ok(total)
 }
 
+/// Predicate and order of the server-wide traces delete on `events`.
+#[cfg(feature = "sqlite")]
+fn server_traces_pass() -> (String, &'static str) {
+    let [_, traces, _] = item_type_predicates("item_type");
+    (
+        format!("{OVERRIDE_PAST} AND {traces}"),
+        OVERRIDE_EVENTS_ORDER,
+    )
+}
+
+/// Predicate and order of the server-wide traces delete on `events`; the SQLite form would sort here.
+#[cfg(not(feature = "sqlite"))]
+fn server_traces_pass() -> (String, &'static str) {
+    let [_, traces, _] = item_type_predicates(SERVER_ITEM_TYPE);
+    (format!("received_at < ?1 AND {traces}"), EVENTS_ORDER)
+}
+
+/// Rollup rows past the cutoff, which callers round down to a whole hour.
+const HOUR_PAST: &str = "hour_bucket < ?1";
+
 /// `timestamp` bounds the index range; `received_at` spares freshly ingested backdated rows.
 const OVERRIDE_PAST: &str = "timestamp < ?1 AND received_at < ?1";
 
-/// Matches `idx_events_project_type_time`; ordering by `timestamp` alone sends both planners elsewhere.
+/// Matches `idx_events_project_type_time` and `idx_events_type_time`; ordering by `timestamp` alone sends both planners elsewhere.
 const OVERRIDE_EVENTS_ORDER: &str = "item_type, timestamp DESC";
 
 /// Delete each project's rows past its override where the override is shorter than the server value.
@@ -247,7 +253,7 @@ async fn override_pass(pool: &DbPool, policy: &Resolved, now: i64) -> Result<usi
                     total += chunked_delete(
                         pool,
                         table,
-                        "hour_bucket < ?1",
+                        HOUR_PAST,
                         Some("hour_bucket"),
                         scope,
                         cutoff.div_euclid(3600) * 3600,
@@ -272,6 +278,51 @@ async fn prune_releases(pool: &DbPool, cutoff: i64) -> Result<usize> {
         cutoff,
     )
     .await
+}
+
+/// Tag rows kept per issue. The cap spans all keys because senders choose the keys.
+const MAX_TAG_ROWS_PER_ISSUE: i64 = 10_000;
+
+/// Delete the tag rows of each issue over the cap, lowest counts first.
+async fn trim_issue_tags(pool: &DbPool) -> Result<usize> {
+    let over: Vec<(i64, String, i64)> = sqlx::query_as(dyn_sql(&format!(
+        "SELECT project_id, fingerprint, COUNT(*) - {MAX_TAG_ROWS_PER_ISSUE} FROM issue_tag_values \
+         GROUP BY project_id, fingerprint HAVING COUNT(*) > {MAX_TAG_ROWS_PER_ISSUE}"
+    )))
+    .fetch_all(pool)
+    .await?;
+
+    // `environment` and `release` go last because the issue filters read them.
+    let sql = format!(
+        "DELETE FROM issue_tag_values WHERE {ROW_ID} IN (\
+           SELECT {ROW_ID} FROM issue_tag_values \
+           WHERE project_id = ?1 AND fingerprint = ?2 \
+           ORDER BY tag_key IN ('environment', 'release'), count LIMIT ?3)"
+    );
+    let mut total = 0usize;
+    for (project_id, fingerprint, mut excess) in over {
+        let key = [(project_id, fingerprint)];
+        while excess > 0 {
+            let limit = excess.min(CHUNK_LIMIT);
+            let mut tx = pool.begin().await?;
+            lock_issues(&mut tx, &key).await?;
+            let deleted = sqlx::query(dyn_sql(&sql))
+                .bind(project_id)
+                .bind(key[0].1.as_str())
+                .bind(limit)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected() as i64;
+            tx.commit().await?;
+            total += deleted as usize;
+            if deleted < limit {
+                break;
+            }
+            excess -= deleted;
+            pause().await;
+        }
+    }
+    Ok(total)
 }
 
 /// Errors, traces and remaining `events` predicates; inlined values are `ItemType` names, never input.
@@ -477,11 +528,38 @@ fn push_issue_recount(qb: &mut sqlx::QueryBuilder<crate::db::Db>, pairs: &[(i64,
     push_pair_in_list(qb, pairs);
 }
 
+/// Lock issue rows in the byte order the aggregation flush upserts them in, so the two can't deadlock.
+#[cfg(not(feature = "sqlite"))]
+pub(super) async fn lock_issues(
+    tx: &mut sqlx::Transaction<'_, crate::db::Db>,
+    keys: &[(i64, String)],
+) -> Result<()> {
+    let mut keys = keys.to_vec();
+    keys.sort_unstable();
+    for chunk in keys.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<crate::db::Db>::new("SELECT 1 FROM issues WHERE ");
+        push_pair_in_list(&mut qb, chunk);
+        qb.push(" ORDER BY project_id, fingerprint COLLATE \"C\" FOR UPDATE");
+        qb.build().execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+/// SQLite has a single writer, so there are no row locks to order.
+#[cfg(feature = "sqlite")]
+pub(super) async fn lock_issues(
+    _tx: &mut sqlx::Transaction<'_, crate::db::Db>,
+    _keys: &[(i64, String)],
+) -> Result<()> {
+    Ok(())
+}
+
 /// Recount issues that lost events and remove the empty ones; returns the number removed.
 pub(super) async fn reconcile_affected_issues(
     tx: &mut sqlx::Transaction<'_, crate::db::Db>,
     issue_keys: &[(i64, String)],
 ) -> Result<u64> {
+    lock_issues(tx, issue_keys).await?;
     let mut removed = 0;
     // Chunk to stay within the DB's bind-variable limit.
     for chunk in issue_keys.chunks(500) {
@@ -1188,6 +1266,51 @@ mod tests {
         assert_eq!(count_rows(&pool, "logs").await, 1);
     }
 
+    #[tokio::test]
+    async fn transaction_rollups_prune_whole_hours_only() {
+        let pool = open_test_db().await;
+        let cutoff_hour = 500_000 * 3600;
+        let cutoff = cutoff_hour + 1800;
+
+        insert_test_transaction_metric(&pool, 1, "/old", cutoff_hour - 3600, cutoff_hour - 1).await;
+        insert_test_transaction_metric(&pool, 1, "/edge", cutoff_hour, cutoff - 60).await;
+
+        let policy = Resolved {
+            metrics: Some(30),
+            ..forever()
+        };
+        let now = cutoff + 30 * DAY;
+        assert_eq!(server_pass(&pool, &policy, now).await.unwrap(), 1);
+
+        let left: Vec<String> =
+            sqlx::query_scalar(sql!("SELECT transaction_name FROM transaction_metrics"))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(left, vec!["/edge"]);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn rollup_server_pass_uses_the_project_hour_index() {
+        let pool = open_test_db().await;
+        let select = chunk_select_sql("transaction_metrics", HOUR_PAST, None, Scope::Server);
+        let mut plans = vec![query_plan(&pool, &select, |q| q.bind(0i64).bind(CHUNK_LIMIT)).await];
+        for h in 0..1000 {
+            insert_test_transaction_metric(&pool, 1 + h % 5, "/t", h * 3600, h * 3600).await;
+        }
+        crate::db::sqlite_analyze(&pool).await.unwrap();
+        plans.push(query_plan(&pool, &select, |q| q.bind(36_000i64).bind(CHUNK_LIMIT)).await);
+
+        for plan in plans {
+            assert!(
+                plan.iter()
+                    .any(|d| d.contains("idx_transaction_metrics_project")),
+                "{select}: {plan:?}"
+            );
+        }
+    }
+
     // Remaining item types follow `base`; cascades follow the parent row's category.
     #[tokio::test]
     async fn remaining_event_types_follow_base_with_cascades() {
@@ -1321,6 +1444,117 @@ mod tests {
         }
     }
 
+    async fn tag_rows(pool: &DbPool, project_id: i64, fingerprint: &str) -> i64 {
+        sqlx::query_scalar(sql!(
+            "SELECT COUNT(*) FROM issue_tag_values WHERE project_id = ?1 AND fingerprint = ?2"
+        ))
+        .bind(project_id)
+        .bind(fingerprint)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sweep_caps_the_tag_rows_of_an_issue() {
+        let pool = open_test_db().await;
+        bulk_insert_tag_values(&pool, 1, "fp", "request_id", 10_600).await;
+        for (project_id, fp, key, count) in [
+            (1i64, "fp", "environment", 1i64),
+            (1, "fp", "release", 1),
+            (1, "other", "browser", 0),
+            (2, "fp", "browser", 0),
+        ] {
+            sqlx::query(sql!(
+                "INSERT INTO issue_tag_values (project_id, fingerprint, tag_key, tag_value, count)
+                 VALUES (?1, ?2, ?3, 'x', ?4)"
+            ))
+            .bind(project_id)
+            .bind(fp)
+            .bind(key)
+            .bind(count)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(run_sweep(&pool, &forever()).await.unwrap(), 602);
+
+        assert_eq!(tag_rows(&pool, 1, "fp").await, 10_000);
+        assert_eq!(tag_rows(&pool, 1, "other").await, 1);
+        assert_eq!(tag_rows(&pool, 2, "fp").await, 1);
+        let high: i64 = sqlx::query_scalar(sql!(
+            "SELECT COUNT(*) FROM issue_tag_values WHERE count = 1000"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(high, 100);
+        let filter_keys: Vec<String> = sqlx::query_scalar(sql!(
+            "SELECT tag_key FROM issue_tag_values
+             WHERE tag_key IN ('environment', 'release') ORDER BY tag_key"
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(filter_keys, vec!["environment", "release"]);
+    }
+
+    #[tokio::test]
+    async fn sweep_caps_release_tag_rows_too() {
+        let pool = open_test_db().await;
+        bulk_insert_tag_values(&pool, 1, "fp", "release", 10_600).await;
+
+        assert_eq!(run_sweep(&pool, &forever()).await.unwrap(), 600);
+        assert_eq!(tag_rows(&pool, 1, "fp").await, 10_000);
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    #[tokio::test]
+    async fn reconcile_locks_issues_in_key_order() {
+        let pool = open_test_db().await;
+        // Two projects keep Postgres off the primary key, whose order would hide a missing lock.
+        insert_issue_in(&pool, 2, "b", 1).await;
+        insert_issue_in(&pool, 1, "a", 1).await;
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM issues WHERE fingerprint = 'a' FOR UPDATE")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let reconcile = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                let keys = [(2, "b".to_string()), (1, "a".to_string())];
+                reconcile_after_event_delete(&pool, &keys).await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let blocked: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_stat_activity
+                     WHERE wait_event_type = 'Lock' AND datname = current_database()",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if blocked > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the reconcile never blocked");
+
+        sqlx::query("SELECT 1 FROM issues WHERE fingerprint = 'b' FOR UPDATE NOWAIT")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(reconcile.await.unwrap().unwrap(), 2);
+    }
+
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn issue_counts_use_a_covering_index() {
@@ -1390,7 +1624,8 @@ mod tests {
     }
 
     fn typed_event_selects() -> Vec<String> {
-        item_type_predicates(SERVER_ITEM_TYPE)
+        let [errors, _, rest] = item_type_predicates(SERVER_ITEM_TYPE);
+        [errors, rest]
             .iter()
             .map(|pred| {
                 chunk_select_sql(
@@ -1438,7 +1673,11 @@ mod tests {
         let pool = open_test_db().await;
         let now = chrono::Utc::now().timestamp();
 
+        #[cfg(feature = "sqlite")]
         let mut plans = typed_event_plans(&pool, 0).await;
+        // On an empty table without statistics Postgres may scan it, a valid plan.
+        #[cfg(not(feature = "sqlite"))]
+        let mut plans = Vec::new();
         seed_mixed_events(&pool, PLAN_ROWS, now - 60 * DAY).await;
         #[cfg(feature = "sqlite")]
         crate::db::sqlite_analyze(&pool).await.unwrap();
@@ -1464,6 +1703,32 @@ mod tests {
             #[cfg(not(feature = "sqlite"))]
             assert!(
                 !plan.iter().any(|d| d.contains("Seq Scan on events")),
+                "{select}: {plan:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn traces_pass_uses_the_type_time_index() {
+        let pool = open_test_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let (pred, order) = server_traces_pass();
+        let select = chunk_select_sql("events", &pred, Some(order), Scope::Server);
+        let plan =
+            |cutoff: i64| query_plan(&pool, &select, move |q| q.bind(cutoff).bind(CHUNK_LIMIT));
+
+        let mut plans = vec![plan(0).await];
+        seed_mixed_events(&pool, PLAN_ROWS, now - 60 * DAY).await;
+        crate::db::sqlite_analyze(&pool).await.unwrap();
+        plans.push(plan(now).await);
+        seed_sqlite_stat1(&pool, VIRT1_STAT1).await;
+        plans.push(plan(now).await);
+
+        for plan in plans {
+            assert!(
+                plan.iter().any(|d| d.contains("idx_events_type_time"))
+                    && !plan.iter().any(|d| d.contains("TEMP B-TREE")),
                 "{select}: {plan:?}"
             );
         }
@@ -1610,7 +1875,6 @@ mod tests {
         for p in [1, 2] {
             insert_test_log(&pool, p, mid, mid).await;
             insert_test_metric(&pool, p, mid, mid).await;
-            // `last_seen` inside the server window keeps pass 1 off these rollups.
             insert_test_transaction_metric(&pool, p, "/old", cutoff_hour - 3600, now).await;
             insert_test_transaction_metric(&pool, p, "/edge", cutoff_hour, now).await;
         }
@@ -1765,8 +2029,8 @@ mod tests {
             scoped("spans", OVERRIDE_PAST, "timestamp"),
             scoped("logs", OVERRIDE_PAST, "timestamp"),
             scoped("metrics", OVERRIDE_PAST, "timestamp"),
-            scoped("transaction_metrics", "hour_bucket < ?1", "hour_bucket"),
-            scoped("client_report_outcomes", "hour_bucket < ?1", "hour_bucket"),
+            scoped("transaction_metrics", HOUR_PAST, "hour_bucket"),
+            scoped("client_report_outcomes", HOUR_PAST, "hour_bucket"),
         ]
     }
 

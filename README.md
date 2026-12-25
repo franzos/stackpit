@@ -50,7 +50,7 @@ claude mcp add --transport http stackpit https://stackpit.example.com/mcp
 
 The client discovers the authorization server, registers itself, and sends you through your normal SSO login. From there it gets 17 tools: list and search issues and events, pull a full event with its stacktrace, walk a trace's spans, check releases and crash-free rates, resolve an issue, file a tracker issue (the one tool that needs a license), and - behind a second consent - create or archive a project. "Why did checkout start failing after yesterday's release?" turns into a question it can actually answer, with real event IDs attached.
 
-It's bearer-only: no cookies, no admin token (deliberately), only access tokens your IdP issued for this exact resource. Access follows your organization membership and is re-read from the IdP on every request, so a demotion upstream lands within the minute. Scopes come in tiers - `stackpit:events:read`, `stackpit:projects:read`, `stackpit:projects:write`, `stackpit:admin`. The first three are what the resource metadata advertises, so one login covers browsing and triage; `stackpit:admin` is deliberately left out, which is what makes creating and archiving projects cost a separate, explicit consent. Call a tool you don't hold the scope for and you get a `403` naming the one you're missing, which a client with incremental consent turns into a prompt for exactly that scope - though not every client implements the step-up, and Claude Code currently doesn't, so the two admin tools are out of reach there.
+It's bearer-only: no cookies, no admin token (deliberately), only access tokens your IdP issued for this exact resource. Every request re-checks the token with the IdP, so a disabled account is out within the minute. Organization membership and role are refreshed at browser login, so a demotion upstream lands the next time that person signs in to the web UI. Scopes come in tiers - `stackpit:events:read`, `stackpit:projects:read`, `stackpit:projects:write`, `stackpit:admin`. The first three are what the resource metadata advertises, so one login covers browsing and triage; `stackpit:admin` is deliberately left out, which is what makes creating and archiving projects cost a separate, explicit consent. Call a tool you don't hold the scope for and you get a `403` naming the one you're missing, which a client with incremental consent turns into a prompt for exactly that scope - though not every client implements the step-up, and Claude Code currently doesn't, so the two admin tools are out of reach there.
 
 **The catch:** there's no per-project access control yet. Authorizing a client grants it every project in every org you belong to. Worth knowing before you click Allow on a shared instance.
 
@@ -130,7 +130,7 @@ The chart is the default batch size. "Knee" is where the write path starts falli
 
 Past eight cores there's nothing more to get out of SQLite, so put the budget into disk and batch size instead. At the low end two cores carry 10,800 events/s at the default batch size, which covers most self-hosted installs.
 
-**Batch size.** The writer commits up to `ingest_batch_size` events per transaction (`[storage]`). Larger transactions amortize SQLite's commit and checkpoint cost; 10000-20000 is the useful range, and 50000 measures identically to 20000 while doubling the WAL. The cost is a bigger all-or-nothing unit: a transaction that fails twice drops up to that many events, and each one holds the write lock longer.
+**Batch size.** The writer commits up to `ingest_batch_size` events per transaction (`[storage]`). Larger transactions amortize SQLite's commit and checkpoint cost; 10000-20000 is the useful range, and 50000 measures identically to 20000 while doubling the WAL. The cost is a bigger all-or-nothing unit: a transaction that still fails after 12 attempts (12.5 s of pauses, plus the time spent waiting for the write lock) drops up to that many events, and each one holds the write lock longer.
 
 **Disk.** WAL mode with `synchronous = NORMAL` skips the fsync per commit but still pays one per checkpoint, so sync latency sets the floor. The reference machine does a 4 KiB `O_DSYNC` write in 1.26 ms; an encrypted consumer SSD is closer to 5 ms and will land well below these numbers. I haven't measured how much of that is the disk alone.
 
@@ -180,7 +180,7 @@ docker pull ghcr.io/franzos/stackpit:latest            # SQLite
 docker pull ghcr.io/franzos/stackpit:latest-postgres   # PostgreSQL
 
 # first run: generate stackpit.toml (with an admin token) into the volume
-docker run --rm -v stackpit-data:/app ghcr.io/franzos/stackpit:latest ./stackpit init
+docker run --rm -v stackpit-data:/app ghcr.io/franzos/stackpit:latest stackpit init
 
 # then serve
 docker run -d --name stackpit \
@@ -190,6 +190,8 @@ docker run -d --name stackpit \
 ```
 
 The SQLite file and `stackpit.toml` live in the working directory (`/app`) — mount a volume there to persist them. Note the admin listener binds to `127.0.0.1` by default, so set `bind = "0.0.0.0:3000"` in `stackpit.toml` for the mapped `3000` port to be reachable from outside the container.
+
+To upgrade, pull the new tag and recreate the container. If you pass a command yourself, use `stackpit ...`, not `./stackpit ...`: a volume on `/app` that was created by v0.4.28 or older holds a copy of that version's binary, and `./stackpit` runs it.
 
 ### Ports
 
@@ -202,7 +204,7 @@ stackpit runs two listeners:
 
 The admin port serves the browsing UI and API. The ingestion port is where your SDKs send events — it's the address you put in your DSN. I've found that keeping these separate makes deployment quite a bit more flexible.
 
-`--ingest-only` skips the admin listener entirely, useful if you want dedicated ingestion nodes.
+`--ingest-only` skips the admin listener entirely, useful if you want dedicated ingestion nodes. At least one full node (plain `stackpit serve`) has to run next to them: it sends the digests and retries failed notifications. Ingest-only nodes pick up filter changes within 60 seconds.
 
 ## Documentation
 

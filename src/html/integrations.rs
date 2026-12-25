@@ -873,10 +873,21 @@ pub async fn test_integration(
         return r;
     }
 
-    let secret = match (&integration.secret, integration.encrypted, &state.encryptor) {
-        (Some(s), true, Some(enc)) => enc.decrypt(s),
-        (Some(s), false, _) => Some(s.clone()),
-        _ => None,
+    let secret = match crate::util::crypto::decrypt_secret(
+        integration.secret.as_deref(),
+        integration.encrypted,
+        state.encryptor.as_deref(),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return render_list(
+                &state,
+                org_filter,
+                Some(Flash::err(chrome.tv1("flash-test-failed", "error", e))),
+                &chrome,
+            )
+            .await
+        }
     };
 
     let event = crate::notify::NotificationEvent {
@@ -2479,6 +2490,17 @@ mod tests {
         integration_id: i64,
         to: &str,
     ) -> Option<String> {
+        activate_page(state, active, integration_id, Some(to), None).await;
+        stored_to(state, integration_id).await
+    }
+
+    async fn activate_page(
+        state: &AppState,
+        active: &ActiveOrg,
+        integration_id: i64,
+        to: Option<&str>,
+        environment_filter: Option<&str>,
+    ) -> String {
         use crate::html::project_integrations as pi;
         let r = pi::activate(
             State(state.clone()),
@@ -2490,15 +2512,22 @@ mod tests {
                 notify_new_issues: None,
                 notify_regressions: None,
                 min_level: None,
-                environment_filter: None,
-                to_address: Some(to.into()),
+                environment_filter: environment_filter.map(String::from),
+                to_address: to.map(String::from),
                 notify_threshold: None,
                 notify_digests: None,
             }),
         )
         .await;
+        page_html(r).await
+    }
+
+    async fn page_html(r: axum::response::Response) -> String {
         assert_eq!(r.status(), StatusCode::OK);
-        stored_to(state, integration_id).await
+        let body = axum::body::to_bytes(r.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
     }
 
     async fn update_with(
@@ -2507,6 +2536,17 @@ mod tests {
         integration_id: i64,
         to: &str,
     ) -> Option<String> {
+        update_row(state, active, integration_id, Some(to), None).await;
+        stored_to(state, integration_id).await
+    }
+
+    async fn update_row(
+        state: &AppState,
+        active: &ActiveOrg,
+        integration_id: i64,
+        to: Option<&str>,
+        environment_filter: Option<&str>,
+    ) {
         use crate::html::project_integrations as pi;
         let row = queries::integrations::get_project_integration(&state.pool, 400, integration_id)
             .await
@@ -2521,15 +2561,14 @@ mod tests {
                 notify_new_issues: Some("on".into()),
                 notify_regressions: None,
                 min_level: None,
-                environment_filter: None,
-                to_address: Some(to.into()),
+                environment_filter: environment_filter.map(String::from),
+                to_address: to.map(String::from),
                 notify_threshold: None,
                 notify_digests: None,
             }),
         )
         .await;
         assert_eq!(r.status(), StatusCode::OK);
-        stored_to(state, integration_id).await
     }
 
     async fn stored_to(state: &AppState, integration_id: i64) -> Option<String> {
@@ -2732,6 +2771,87 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(row.notify_new_issues, "a stored display name can stay");
+    }
+
+    #[tokio::test]
+    async fn environment_filter_is_trimmed() {
+        let (state, active) = mail_fixture().await;
+        let id = mail_integration(&state, "env", None).await;
+        let stored = || async {
+            queries::integrations::get_project_integration(&state.pool, 400, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .environment_filter
+        };
+
+        activate_page(&state, &active, id, None, Some(" production ")).await;
+        assert_eq!(stored().await.as_deref(), Some("production"));
+
+        update_row(&state, &active, id, None, Some("staging ")).await;
+        assert_eq!(stored().await.as_deref(), Some("staging"));
+
+        update_row(&state, &active, id, None, Some("  ")).await;
+        assert_eq!(stored().await, None);
+    }
+
+    const UNDECRYPTABLE: &str = "be decrypted; check STACKPIT_MASTER_KEY";
+
+    async fn undecryptable_integration(state: &AppState, kind: &str, url: Option<&str>) -> i64 {
+        queries::integrations::create_integration(
+            &state.pool,
+            40,
+            "undecryptable",
+            kind,
+            url,
+            Some("garbage"),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_buttons_show_an_undecryptable_secret() {
+        let (state, active) = mail_fixture().await;
+        let id =
+            undecryptable_integration(&state, "webhook", Some("https://hooks.invalid/x")).await;
+        seed_row(&state, id).await;
+        let row = queries::integrations::get_project_integration(&state.pool, 400, id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let r = test_integration(
+            State(state.clone()),
+            Chrome(test_chrome()),
+            active.clone(),
+            Path(id),
+        )
+        .await;
+        assert!(page_html(r).await.contains(UNDECRYPTABLE), "org list");
+
+        let r = crate::html::project_integrations::test(
+            State(state.clone()),
+            active,
+            Chrome(test_chrome()),
+            Path((400, row.id)),
+        )
+        .await;
+        assert!(page_html(r).await.contains(UNDECRYPTABLE), "project page");
+    }
+
+    #[tokio::test]
+    async fn recipient_check_shows_an_undecryptable_secret() {
+        let (state, active) = mail_fixture().await;
+        let id = undecryptable_integration(&state, "email", None).await;
+
+        let to = "ops@company.example";
+        let html = activate_page(&state, &active, id, Some(to), None).await;
+        assert!(html.contains(UNDECRYPTABLE));
+        assert_eq!(stored_to(&state, id).await, None);
     }
 
     // The success path is not reachable here: every non-email kind passes through

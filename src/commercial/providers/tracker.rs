@@ -74,7 +74,12 @@ pub fn issue_api_url(
         IntegrationKind::GitHub | IntegrationKind::Forgejo => {
             let owner = target.owner.as_deref().ok_or_else(|| missing("owner"))?;
             let repo = target.repo.as_deref().ok_or_else(|| missing("repo"))?;
-            Ok(format!("{base}/repos/{owner}/{repo}/issues"))
+            let api = if kind == IntegrationKind::Forgejo && !base.ends_with("/api/v1") {
+                "/api/v1"
+            } else {
+                ""
+            };
+            Ok(format!("{base}{api}/repos/{owner}/{repo}/issues"))
         }
         IntegrationKind::GitLab => {
             let path = target
@@ -230,8 +235,30 @@ mod tests {
         );
         assert_eq!(
             issue_api_url(IntegrationKind::Forgejo, &target).unwrap(),
-            "https://github.example/repos/acme/backend/issues"
+            "https://github.example/api/v1/repos/acme/backend/issues"
         );
+    }
+
+    #[test]
+    fn issue_api_url_forgejo_takes_a_plain_or_an_api_base() {
+        for base in [
+            "https://forgejo.example",
+            "https://forgejo.example/",
+            "https://forgejo.example/api/v1",
+            "https://forgejo.example/api/v1/",
+        ] {
+            let target = TrackerTarget {
+                base_url: base.into(),
+                owner: Some("acme".into()),
+                repo: Some("backend".into()),
+                gitlab_path: None,
+            };
+            assert_eq!(
+                issue_api_url(IntegrationKind::Forgejo, &target).unwrap(),
+                "https://forgejo.example/api/v1/repos/acme/backend/issues",
+                "{base}"
+            );
+        }
     }
 
     #[test]

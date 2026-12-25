@@ -1771,6 +1771,7 @@ mod tests {
             total: 1,
             crashed,
             errored,
+            errored_sid: None,
             abnormal: 0,
             did: did.map(String::from),
             is_aggregate: false,
@@ -1998,9 +1999,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_update_sequence_stores_one_session_one_errored() {
         let pool = test_pool().await;
+        let seen = crate::ingest::models::new_errored_sessions();
         let mut acc = Accumulators::new();
         let payloads = [
             r#"{"sid":"s1","init":true,"status":"ok","errors":0,"attrs":{"release":"app@seq"}}"#,
+            r#"{"sid":"s1","status":"ok","errors":1,"attrs":{"release":"app@seq"}}"#,
             r#"{"sid":"s1","status":"ok","errors":1,"attrs":{"release":"app@seq"}}"#,
             r#"{"sid":"s1","status":"exited","errors":1,"attrs":{"release":"app@seq"}}"#,
         ];
@@ -2017,6 +2020,7 @@ mod tests {
                 &ItemType::Session,
                 &mut e,
             );
+            crate::ingest::models::count_errored_once(&seen, &mut e.session_buckets);
             insert_event(&pool, &e).await.unwrap();
             acc.accumulate(&e);
         }
@@ -2048,6 +2052,7 @@ mod tests {
                 total: 1,
                 crashed,
                 errored: 0,
+                errored_sid: None,
                 abnormal: 0,
                 did: None,
                 is_aggregate: false,
@@ -2091,6 +2096,7 @@ mod tests {
             total: 100,
             crashed: 3,
             errored: 5,
+            errored_sid: None,
             abnormal: 0,
             did: None,
             is_aggregate: true,
@@ -2129,6 +2135,7 @@ mod tests {
                 total: 1,
                 crashed: 0,
                 errored: 0,
+                errored_sid: None,
                 abnormal: 0,
                 did: None,
                 is_aggregate: false,

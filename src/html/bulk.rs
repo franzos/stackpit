@@ -135,6 +135,7 @@ async fn delete_events(
     project_id: Option<u64>,
     org_ids: Option<Vec<i64>>,
 ) -> anyhow::Result<u64> {
+    let started = queries::bulk::delete_cutoff(&state.pool).await?;
     let pool = state.writer_pool.clone();
     run_to_completion(async move {
         queries::bulk::bulk_delete_events(
@@ -143,6 +144,7 @@ async fn delete_events(
             filter.as_ref(),
             project_id,
             org_ids.as_deref(),
+            started,
         )
         .await
     })
@@ -291,6 +293,10 @@ async fn handle_issue_bulk(
         .await
         .map(|_| ())
     } else {
+        let started = match queries::bulk::delete_cutoff(&state.pool).await {
+            Ok(started) => started,
+            Err(e) => return HtmlError::from(e).into_response(),
+        };
         let pool = state.writer_pool.clone();
         run_to_completion(async move {
             queries::bulk::bulk_delete_issues(
@@ -299,6 +305,7 @@ async fn handle_issue_bulk(
                 filter.as_ref(),
                 project_id,
                 since,
+                started,
             )
             .await
         })
@@ -414,6 +421,10 @@ pub async fn monitor_checkins_bulk(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+
     use super::*;
     use crate::db::{sql, DbPool};
     use crate::html::utils::{issue_filter_from_params, ListParams};
@@ -842,6 +853,101 @@ mod tests {
         }
     }
 
+    /// Holds up every delete until the returned sender fires.
+    async fn block_deletes() -> oneshot::Sender<()> {
+        let (held_tx, held) = oneshot::channel();
+        let (release, released) = oneshot::channel::<()>();
+        tokio::spawn(run_to_completion(async move {
+            let _ = held_tx.send(());
+            let _ = released.await;
+            Ok(())
+        }));
+        held.await.unwrap();
+        release
+    }
+
+    /// Stores a fatal event in project 10, received at the database's current time.
+    async fn receive_event(pool: &DbPool, id: &str, fingerprint: &str) {
+        sqlx::query(sql!(
+            "INSERT INTO events (event_id, item_type, project_id, public_key, timestamp, level, fingerprint)
+             VALUES (?1, 'event', 10, 'testkey', 100, 'fatal', ?2)"
+        ))
+        .bind(id)
+        .bind(fingerprint)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn filter_delete_stops_at_the_click() {
+        let mut outcomes = Vec::new();
+        for by_issue in [false, true] {
+            let f = Fixture::new().await;
+            insert_test_issue(f.pool(), "fp", 10, None, None, 100, 100, 1, "unresolved").await;
+            receive_event(f.pool(), "before", "fp").await;
+
+            let release = block_deletes().await;
+            let state = f.state.clone();
+            let request = tokio::spawn(async move {
+                if by_issue {
+                    let form = body("delete", &[("mode", "all_matching")]);
+                    issues_bulk(State(state), superuser(), ProjectPath(10), form).await
+                } else {
+                    let form = body("delete", &[("mode", "all_matching"), ("level", "fatal")]);
+                    events_bulk(State(state), superuser(), form).await
+                }
+            });
+            tokio::time::sleep(Duration::from_secs(2)).await;
+
+            receive_event(f.pool(), "after", "fp").await;
+            receive_event(f.pool(), "new", "fp-new").await;
+            insert_test_issue(
+                f.pool(),
+                "fp-new",
+                10,
+                None,
+                None,
+                100,
+                100,
+                1,
+                "unresolved",
+            )
+            .await;
+            sqlx::query(sql!(
+                "UPDATE issues SET user_hll = ?1 WHERE fingerprint = 'fp-new'"
+            ))
+            .bind(vec![1u8])
+            .execute(f.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO issue_tag_values (project_id, fingerprint, tag_key, tag_value, count)
+                 VALUES (10, 'fp-new', 'browser', 'firefox', 1)",
+            )
+            .execute(f.pool())
+            .await
+            .unwrap();
+
+            release.send(()).unwrap();
+            assert_eq!(request.await.unwrap().status(), StatusCode::SEE_OTHER);
+
+            let events = f
+                .sorted("SELECT event_id FROM events WHERE level = 'fatal'")
+                .await;
+            let users: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT user_hll FROM issues WHERE fingerprint = 'fp-new'")
+                    .fetch_optional(f.pool())
+                    .await
+                    .unwrap()
+                    .flatten();
+            let tags = count_rows(f.pool(), "issue_tag_values").await;
+            outcomes.push((events, users, tags));
+        }
+        let expected = (vec!["after".into(), "new".into()], Some(vec![1u8]), 1);
+        assert_eq!(outcomes, [expected.clone(), expected], "events, issues");
+    }
+
     #[tokio::test]
     async fn dropped_request_still_finishes_the_delete() {
         let f = Fixture::new().await;
@@ -850,13 +956,17 @@ mod tests {
         }
         insert_test_issue(f.pool(), "fp", 10, None, None, 100, 100, 2, "unresolved").await;
 
-        // A superuser delete across projects awaits nothing before it starts, so one poll is enough.
-        let form = [("mode", "all_matching"), ("level", "fatal")];
-        tokio::select! {
-            biased;
-            _ = f.events_bulk(superuser(), &form) => panic!("answered on the first poll"),
-            () = std::future::ready(()) => {}
-        }
+        let release = block_deletes().await;
+        let state = f.state.clone();
+        let request = tokio::spawn(async move {
+            let form = [("mode", "all_matching"), ("level", "fatal")];
+            events_bulk(State(state), superuser(), body("delete", &form)).await
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert!(f.events().await.contains(&"gone".to_string()));
+        release.send(()).unwrap();
 
         let issue_count = async {
             loop {
@@ -867,10 +977,10 @@ mod tests {
                 if count == 1 {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        tokio::time::timeout(std::time::Duration::from_secs(20), issue_count)
+        tokio::time::timeout(Duration::from_secs(20), issue_count)
             .await
             .expect("the delete runs on and recounts the issue");
         assert!(!f.events().await.contains(&"gone".to_string()));

@@ -198,6 +198,32 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_row_links_to_the_replay_page() {
+        use crate::ingest::models::ItemType;
+
+        let mut tmpl = empty_template(langid!("en"));
+        tmpl.result.items = [
+            ("e1", ItemType::Event),
+            ("r1", ItemType::ReplayRecording),
+            ("r2", ItemType::ReplayVideo),
+        ]
+        .map(|(event_id, item_type)| queries::EventSummary {
+            item_type,
+            ..summary(event_id, None)
+        })
+        .into();
+        tmpl.result.total = 3;
+        let out = tmpl.render().expect("render");
+
+        for path in ["events/e1", "replays/r1", "replays/r2"] {
+            assert!(
+                out.contains(&format!("href=\"/web/projects/7/{path}/\"")),
+                "{path}: {out}"
+            );
+        }
+    }
+
+    #[test]
     fn event_list_posts_the_project_filter() {
         let hidden = r#"<input type="hidden" name="project_id""#;
         let mut tmpl = empty_template(langid!("en"));

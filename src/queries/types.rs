@@ -540,16 +540,14 @@ impl BoundedCount {
 pub struct ProjectNavCounts {
     pub transaction_count: u64,
     pub monitor_count: u64,
-    pub session_count: u64,
-    pub user_report_count: u64,
-    pub client_report_count: u64,
+    pub session_count: BoundedCount,
+    pub user_report_count: BoundedCount,
+    pub client_report_count: BoundedCount,
     pub log_count: BoundedCount,
     pub span_count: BoundedCount,
     pub metric_count: BoundedCount,
-    pub profile_count: u64,
-    pub replay_count: u64,
-    /// All rows in `events` for the project, every item_type.
-    pub event_count: u64,
+    pub profile_count: BoundedCount,
+    pub replay_count: BoundedCount,
     /// Human label for the project: stored `name` if set, else `Project {id}`.
     /// Lives on `ProjectNavCounts` because every per-project template already
     /// renders this struct for tab badges.

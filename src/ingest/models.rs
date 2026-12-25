@@ -54,10 +54,10 @@ impl std::str::FromStr for Level {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s.to_ascii_lowercase().as_str() {
             "debug" => Self::Debug,
-            "info" => Self::Info,
+            "info" | "log" => Self::Info,
             "warning" | "warn" => Self::Warning,
             "error" => Self::Error,
-            "fatal" => Self::Fatal,
+            "fatal" | "critical" => Self::Fatal,
             _ => Self::Unknown,
         })
     }
@@ -80,11 +80,35 @@ pub struct SessionBucket {
     pub total: u64,
     pub crashed: u64,
     pub errored: u64,
+    /// Hash of project and session id, set on single-session updates that count as errored.
+    pub errored_sid: Option<u64>,
     pub abnormal: u64,
     pub did: Option<String>,
     /// True when this bucket came from a `sessions` aggregate (no per-user
     /// identity); marks crash-free-users as unavailable.
     pub is_aggregate: bool,
+}
+
+const ERRORED_SESSIONS_CAP: usize = 10_000;
+
+/// Hashed ids of the sessions most recently counted as errored.
+pub type ErroredSessions = parking_lot::Mutex<lru::LruCache<u64, ()>>;
+
+pub fn new_errored_sessions() -> ErroredSessions {
+    let cap = std::num::NonZeroUsize::new(ERRORED_SESSIONS_CAP)
+        .expect("ERRORED_SESSIONS_CAP is non-zero");
+    parking_lot::Mutex::new(lru::LruCache::new(cap))
+}
+
+/// SDKs repeat an errored update; only a session's first one keeps its `errored` count.
+pub fn count_errored_once(seen: &ErroredSessions, buckets: &mut [SessionBucket]) {
+    for bucket in buckets {
+        if let Some(sid) = bucket.errored_sid {
+            if seen.lock().put(sid, ()).is_some() {
+                bucket.errored = 0;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +126,8 @@ pub struct StorableEvent {
     pub release: Option<String>,
     pub environment: Option<String>,
     pub server_name: Option<String>,
+    /// Loopback host in `request.url`, or a loopback `user.ip_address`.
+    pub from_localhost: bool,
     pub transaction_name: Option<String>,
     pub title: Option<String>,
     /// Set once extraction derived `title`; `enrich_event` then skips its re-parse.
@@ -324,6 +350,7 @@ impl StorableEvent {
             release: None,
             environment: None,
             server_name: None,
+            from_localhost: false,
             transaction_name: None,
             title: None,
             title_checked: false,
@@ -484,6 +511,7 @@ impl StorableEvent {
             release: None,
             environment: None,
             server_name: None,
+            from_localhost: false,
             transaction_name: None,
             title: Some("test".to_string()),
             title_checked: false,
@@ -653,6 +681,7 @@ mod tests {
                 total: 1,
                 crashed: 0,
                 errored: 0,
+                errored_sid: None,
                 abnormal: 0,
                 did: Some("d".repeat(9)),
                 is_aggregate: false,
@@ -779,8 +808,11 @@ mod tests {
     }
 
     #[test]
-    fn level_from_str_warn_alias() {
+    fn level_from_str_aliases() {
         assert_eq!("warn".parse::<Level>().unwrap(), Level::Warning);
+        assert_eq!("log".parse::<Level>().unwrap(), Level::Info);
+        assert_eq!("critical".parse::<Level>().unwrap(), Level::Fatal);
+        assert_eq!("CRITICAL".parse::<Level>().unwrap(), Level::Fatal);
     }
 
     #[test]

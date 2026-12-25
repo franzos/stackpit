@@ -21,7 +21,7 @@ A license is a base64 blob of about 4.8 KB, signed with ML-DSA-65 and Ed25519 to
 
 - **No phone-home.** Verification is local; nothing about a license is ever sent over the network.
 - **No host binding.** There's no machine fingerprint or activation server tying a license to a specific box.
-- **No seat counting.** Stackpit doesn't count seats. (A `max_orgs` cap exists in the license shape for future use, but nothing enforces it today.)
+- **No seat counting.** Stackpit doesn't count seats. A license can carry a `max_orgs` cap, which is enforced when an organization is created or taken over from your IdP. Personal orgs don't count.
 - **The deterrent is the signed watermark, not DRM.** The customer name, contact email, and license id live inside the signed claims, surfaced on the `/web/admin/license` page and in the boot logs. Because they're inside the signature, they can't be edited without invalidating the blob: a leaked key advertises exactly who leaked it. That's a tripwire and a contractual deterrent, not a technical lock.
 
 ### Active, grace, and locked

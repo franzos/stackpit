@@ -91,6 +91,8 @@ pub async fn create_alert_rule(
     cooldown_secs: i64,
 ) -> Result<i64> {
     check_alert_rule_fields(threshold_count, window_secs, cooldown_secs)?;
+    super::check_len("trigger_kind", trigger_kind)?;
+    super::check_len("fingerprint", fingerprint.unwrap_or_default())?;
     // Count-then-insert: concurrent creates can overshoot the cap slightly.
     let count: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM alert_rules WHERE org_id = ?1"))
         .bind(org_id)
@@ -863,6 +865,31 @@ mod tests {
                     .unwrap(),
                 1
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn alert_rule_text_is_bounded() {
+        let pool = open_test_db().await;
+        let (fits, long) = ("é".repeat(200), "é".repeat(201));
+        for (fingerprint, kind, ok) in [
+            (Some(&long), &fits, false),
+            (None, &long, false),
+            (Some(&fits), &fits, true),
+        ] {
+            let created = create_alert_rule(
+                &pool,
+                1,
+                None,
+                fingerprint.map(String::as_str),
+                kind,
+                None,
+                None,
+                0,
+            )
+            .await;
+            assert_eq!(created.is_ok(), ok, "{created:?}");
+            assert_eq!(is_invalid_input(&created), !ok, "{created:?}");
         }
     }
 

@@ -497,33 +497,6 @@ pub async fn delete_chunks(pool: &DbPool, checksums: &[String], project_id: u64)
     Ok(())
 }
 
-/// Load and decompress a sourcemap by debug_id (scoped to project_id), then parse it.
-pub async fn load_sourcemap(
-    pool: &DbPool,
-    debug_id: &str,
-    project_id: u64,
-) -> Result<Option<sourcemap::SourceMap>> {
-    let row = sqlx::query(sql!(
-        "SELECT data FROM sourcemaps WHERE debug_id = ?1 AND project_id = ?2"
-    ))
-    .bind(debug_id)
-    .bind(project_id as i64)
-    .fetch_optional(pool)
-    .await?;
-
-    let row = match row {
-        Some(r) => r,
-        None => return Ok(None),
-    };
-
-    let compressed: Vec<u8> = row.get("data");
-    let sm = tokio::task::spawn_blocking(move || decode_sourcemap(&compressed))
-        .await
-        .context("sourcemap decode task join failed")??;
-
-    Ok(Some(sm))
-}
-
 /// Load and parse sourcemaps for one render (scoped to `project_id`), within
 /// [`MAX_RENDER_DECODED_BYTES`]. Missing, unparseable or over-budget ids are
 /// absent from the returned map.
@@ -730,10 +703,8 @@ mod tests {
 
         store_sourcemap(&pool, &map, 1).await.unwrap();
         assert_eq!(cleanup_old_sourcemaps(&pool, 3600).await.unwrap(), 0);
-        assert!(load_sourcemap(&pool, "aaaaaaaa1111", 1)
-            .await
-            .unwrap()
-            .is_some());
+        let ids = ["aaaaaaaa1111".to_string()];
+        assert_eq!(load_sourcemaps(&pool, &ids, 1).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -781,8 +752,9 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(load_sourcemap(&pool, "dead", 1).await.unwrap().is_some());
-        assert!(load_sourcemap(&pool, "dead", 2).await.unwrap().is_none());
+        let ids = ["dead".to_string()];
+        assert_eq!(load_sourcemaps(&pool, &ids, 1).await.unwrap().len(), 1);
+        assert!(load_sourcemaps(&pool, &ids, 2).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -911,9 +883,10 @@ mod tests {
             .await
             .unwrap();
 
-        let sm1 = load_sourcemap(&pool, "beef", 1).await.unwrap().unwrap();
-        let sm2 = load_sourcemap(&pool, "beef", 2).await.unwrap().unwrap();
-        assert_eq!(sm1.get_source(0), Some("a.js"));
-        assert_eq!(sm2.get_source(0), Some("b.js"));
+        let ids = ["beef".to_string()];
+        let maps1 = load_sourcemaps(&pool, &ids, 1).await.unwrap();
+        let maps2 = load_sourcemaps(&pool, &ids, 2).await.unwrap();
+        assert_eq!(maps1["beef"].get_source(0), Some("a.js"));
+        assert_eq!(maps2["beef"].get_source(0), Some("b.js"));
     }
 }

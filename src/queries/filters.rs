@@ -173,7 +173,7 @@ pub async fn list_discard_stats(
     #[cfg(not(feature = "sqlite"))]
     let query = sql!(
         "SELECT date, reason, CAST(SUM(count) AS BIGINT) FROM discard_stats
-         WHERE project_id = ?1 AND date >= (CURRENT_DATE - INTERVAL '7 days')::text
+         WHERE project_id = ?1 AND date >= (CURRENT_DATE - 7)::text
          GROUP BY date, reason ORDER BY date DESC, reason"
     );
 
@@ -807,6 +807,26 @@ mod tests {
         assert_eq!(
             list_discard_stats(&pool, 1).await.unwrap(),
             vec![(today, "rate_limit".to_string(), 2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_stats_cover_seven_days() {
+        let pool = open_test_db().await;
+        let day = |ago| {
+            (chrono::Utc::now() - chrono::Duration::days(ago))
+                .format("%Y-%m-%d")
+                .to_string()
+        };
+        for ago in [7, 8] {
+            upsert_discard_stats(&pool, 1, "rate_limit", None, &day(ago), 1)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            list_discard_stats(&pool, 1).await.unwrap(),
+            vec![(day(7), "rate_limit".to_string(), 1)]
         );
     }
 

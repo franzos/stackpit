@@ -4,9 +4,10 @@ pub mod rate_limit;
 use crate::commercial::LicenseHandle;
 use crate::config::Config;
 use crate::db::DbPool;
+use crate::domain::IntegrationKind;
 use crate::providers;
 use crate::queries;
-use crate::util::crypto::SecretEncryptor;
+use crate::util::crypto::{decrypt_secret, SecretEncryptor};
 use lru::LruCache;
 use parking_lot::Mutex;
 use queue::DeliveryTarget;
@@ -121,7 +122,7 @@ pub struct DigestIssue {
 }
 
 /// Cap on concurrent in-flight deliveries; each task holds a client and up to
-/// ~22s of retry/timeout, so bursts queue rather than spawn unbounded tasks.
+/// ~22s of retry/timeout (mail: ~2 minutes), so bursts queue rather than spawn unbounded tasks.
 const MAX_CONCURRENT_DISPATCH: usize = 32;
 
 /// Separate from the dispatch bound so a manual replay can't starve automatic delivery.
@@ -333,11 +334,14 @@ pub async fn run_dispatcher(
                 continue;
             }
 
-            if !passes_env_set_filter(
-                &event.environments,
-                event.environment.as_deref(),
-                pi.environment_filter.as_deref(),
-            ) {
+            // A digest covers every environment and names none.
+            if !matches!(event.trigger, NotifyTrigger::Digest)
+                && !passes_env_set_filter(
+                    &event.environments,
+                    event.environment.as_deref(),
+                    pi.environment_filter.as_deref(),
+                )
+            {
                 continue;
             }
 
@@ -353,11 +357,11 @@ pub async fn run_dispatcher(
                 continue;
             }
 
-            let secret = match (&pi.integration_secret, pi.integration_encrypted, &encryptor) {
-                (Some(s), true, Some(enc)) => enc.decrypt(s),
-                (Some(s), false, _) => Some(s.clone()),
-                _ => None,
-            };
+            let secret = decrypt_secret(
+                pi.integration_secret.as_deref(),
+                pi.integration_encrypted,
+                encryptor.as_deref(),
+            );
 
             let kind = pi.integration_kind;
             let url = pi.integration_url.clone();
@@ -385,14 +389,26 @@ pub async fn run_dispatcher(
                 let kind_label = kind.as_str();
                 let web_base = config.server.web_base();
 
-                // Email has no client/url/SSRF surface; polymail owns the endpoint.
-                if let crate::domain::IntegrationKind::Email = kind {
-                    let Some(email_cfg) = config.email.as_ref() else {
-                        tracing::warn!(
-                            "notify: {name:?} (email) skipped; no [email] section configured"
-                        );
+                // Ahead of the secret check, which queues: a disabled mailer must queue nothing.
+                let email_cfg = config.email.as_ref().filter(|c| c.enabled);
+                if kind == IntegrationKind::Email && email_cfg.is_none() {
+                    tracing::warn!(
+                        "notify: {name:?} (email) skipped; [email] is absent or disabled"
+                    );
+                    return;
+                }
+
+                let secret = match secret {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!("notify: {name:?} ({kind_label}) not sent, queueing: {e}");
+                        queue::enqueue_failed(&pool, &writer_pool, &target, &event, e).await;
                         return;
-                    };
+                    }
+                };
+
+                // Email has no client/url/SSRF surface; polymail owns the endpoint.
+                if let (IntegrationKind::Email, Some(email_cfg)) = (kind, email_cfg) {
                     send_or_enqueue(
                         &pool,
                         &writer_pool,
@@ -759,11 +775,10 @@ mod tests {
         assert!(passes_min_level(None, Some("fatal")));
     }
 
-    // A non-standard SDK level ("critical") used to rank as debug and get
-    // suppressed by every min_level filter.
+    // An unknown level ranks as debug, so ranking alone would suppress it.
     #[test]
     fn min_level_lets_unrecognized_levels_through() {
-        assert!(passes_min_level(Some("critical"), Some("error")));
+        assert!(passes_min_level(Some("notice"), Some("error")));
         assert!(passes_min_level(Some("err"), Some("fatal")));
     }
 
@@ -819,6 +834,57 @@ mod tests {
         assert!(!passes_env_set_filter(&[], None, Some("production")));
     }
 
+    async fn activate(pool: &DbPool, integration_id: i64, environment_filter: Option<&str>) {
+        queries::integrations::activate_project_integration(
+            pool,
+            42,
+            integration_id,
+            true,
+            true,
+            None,
+            environment_filter,
+            None,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Dispatches `event`, then waits up to `wait_secs` for queue rows and returns their errors.
+    async fn dispatch(
+        pool: &DbPool,
+        config: Config,
+        event: NotificationEvent,
+        wait_secs: u64,
+    ) -> Vec<String> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(event).await.unwrap();
+        drop(tx);
+        run_dispatcher(
+            rx,
+            pool.clone(),
+            pool.clone(),
+            None,
+            Arc::new(config),
+            Arc::new(NotifyRateLimiter::new(10, 10)),
+            crate::commercial::fully_licensed(),
+            NotifyRuntime::new(),
+        )
+        .await;
+
+        for _ in 0..wait_secs * 10 {
+            let items = queries::notify_queue::list_for_org(pool, 5, 50)
+                .await
+                .unwrap();
+            if !items.is_empty() {
+                return items.into_iter().filter_map(|i| i.last_error).collect();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Vec::new()
+    }
+
     #[tokio::test]
     async fn unresolvable_host_is_queued() {
         let (pool, target) = queue_fixture().await;
@@ -829,50 +895,87 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        queries::integrations::activate_project_integration(
-            &pool,
-            42,
-            target.integration_id,
-            true,
-            true,
-            None,
-            None,
-            None,
-            true,
-            true,
-        )
-        .await
-        .unwrap();
+        activate(&pool, target.integration_id, None).await;
 
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        tx.send(sample_event()).await.unwrap();
-        drop(tx);
-        run_dispatcher(
-            rx,
-            pool.clone(),
-            pool.clone(),
-            None,
-            Arc::new(Config::default()),
-            Arc::new(NotifyRateLimiter::new(10, 10)),
-            crate::commercial::fully_licensed(),
-            NotifyRuntime::new(),
-        )
-        .await;
-
-        // The send runs in a spawned task, and a resolver may take seconds to give up.
-        let mut items = Vec::new();
-        for _ in 0..300 {
-            items = queries::notify_queue::list_for_org(&pool, 5, 50)
-                .await
-                .unwrap();
-            if !items.is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert_eq!(items.len(), 1);
-        let error = items[0].last_error.as_deref().unwrap();
+        // A resolver may take seconds to give up.
+        let errors = dispatch(&pool, Config::default(), sample_event(), 30).await;
+        assert_eq!(errors.len(), 1);
+        let error = &errors[0];
         assert!(error.starts_with("cannot resolve webhook host"), "{error}");
         assert!(!error.contains("secret"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn undecryptable_secret_is_queued_not_sent() {
+        let (pool, target) = queue_fixture().await;
+        sqlx::query(crate::db::sql!(
+            "UPDATE integrations SET url = 'https://hooks.invalid/x', secret = 'garbage', encrypted = TRUE WHERE id = ?1"
+        ))
+        .bind(target.integration_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        activate(&pool, target.integration_id, None).await;
+
+        let errors = dispatch(&pool, Config::default(), sample_event(), 30).await;
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("can't be decrypted"), "{}", errors[0]);
+    }
+
+    #[tokio::test]
+    async fn digest_ignores_the_environment_filter() {
+        let (pool, target) = queue_fixture().await;
+        sqlx::query(crate::db::sql!(
+            "UPDATE integrations SET url = 'https://hooks.invalid/x' WHERE id = ?1"
+        ))
+        .bind(target.integration_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        activate(&pool, target.integration_id, Some("production")).await;
+
+        let digest = NotificationEvent {
+            trigger: NotifyTrigger::Digest,
+            environment: None,
+            environments: Vec::new(),
+            ..sample_event()
+        };
+        let errors = dispatch(&pool, Config::default(), digest, 30).await;
+        assert_eq!(errors.len(), 1, "the digest reached the delivery");
+    }
+
+    #[tokio::test]
+    async fn disabled_email_queues_nothing() {
+        let (pool, _) = queue_fixture().await;
+        for (name, secret) in [("mail", None), ("mail-undecryptable", Some("garbage"))] {
+            let id = queries::integrations::create_integration(
+                &pool,
+                5,
+                name,
+                "email",
+                None,
+                secret,
+                None,
+                secret.is_some(),
+                false,
+            )
+            .await
+            .unwrap();
+            activate(&pool, id, None).await;
+        }
+        let config = Config {
+            email: Some(crate::config::EmailConfig {
+                enabled: false,
+                from_address: Some("alerts@company.example".into()),
+                from_name: None,
+                lock: false,
+                provider: polymail::ProviderConfig::Postmark { token: "t".into() },
+            }),
+            ..Config::default()
+        };
+
+        // A failed send is queued after its 2 s retry pause.
+        let errors = dispatch(&pool, config, sample_event(), 3).await;
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }

@@ -167,17 +167,17 @@ impl FilterEngine {
             }
 
             if filters.contains("localhost") {
-                if let Some(ref sn) = event.server_name {
-                    if sn.eq_ignore_ascii_case("localhost")
+                let local_server = event.server_name.as_deref().is_some_and(|sn| {
+                    sn.eq_ignore_ascii_case("localhost")
                         || sn == "127.0.0.1"
                         || sn == "::1"
                         || starts_with_ignore_ascii_case(sn, "192.168.")
                         || starts_with_ignore_ascii_case(sn, "10.")
-                    {
-                        return FilterVerdict::Drop {
-                            reason: DropReason::Localhost,
-                        };
-                    }
+                });
+                if event.from_localhost || local_server {
+                    return FilterVerdict::Drop {
+                        reason: DropReason::Localhost,
+                    };
                 }
             }
         }
@@ -404,9 +404,9 @@ impl FilterEngine {
         FilterVerdict::Accept
     }
 
-    // Combined pre-body-parse filter (rate limit + UA + IP, one snapshot)
+    // Combined pre-body-parse filter (UA + IP + rate limit, one snapshot)
 
-    /// Cheap checks before parsing the body (rate limit, UA, IP) sharing one snapshot.
+    /// Cheap checks before parsing the body; the rate limit is last so blocked requests don't spend it.
     pub fn pre_filter_check(
         &self,
         public_key: &str,
@@ -415,10 +415,6 @@ impl FilterEngine {
         client_ip: Option<&str>,
     ) -> Result<(), PreFilterReject> {
         let snap = self.snapshot();
-
-        if let Err(retry_after) = self.check_rate_limit_with_snap(public_key, project_id, &snap) {
-            return Err(PreFilterReject::RateLimited(retry_after));
-        }
 
         if let Some(ua) = user_agent {
             if self
@@ -433,6 +429,10 @@ impl FilterEngine {
             if self.check_ip_with_snap(ip_str, project_id, &snap).is_drop() {
                 return Err(PreFilterReject::DroppedIp);
             }
+        }
+
+        if let Err(retry_after) = self.check_rate_limit_with_snap(public_key, project_id, &snap) {
+            return Err(PreFilterReject::RateLimited(retry_after));
         }
 
         Ok(())
@@ -534,6 +534,11 @@ mod tests {
 
         event.server_name = Some("prod-web-01".to_string());
         assert!(!engine.check(&event).is_drop());
+
+        event.server_name = None;
+        assert!(!engine.check(&event).is_drop());
+        event.from_localhost = true;
+        assert!(engine.check(&event).is_drop());
     }
 
     #[test]
@@ -563,6 +568,24 @@ mod tests {
             .is_drop());
         assert!(engine.check_user_agent("Consul Health Check", 1).is_drop());
         assert!(!engine.check_user_agent("Mozilla/5.0", 1).is_drop());
+    }
+
+    #[test]
+    fn blocked_requests_do_not_spend_the_rate_limit() {
+        let mut data = FilterData::default();
+        data.ip_blocklist
+            .insert(1, vec![CidrBlock::parse("10.0.0.0/8").unwrap()]);
+        let engine = FilterEngine::new(data, 5, vec![], vec![]);
+
+        for _ in 0..5 {
+            assert!(matches!(
+                engine.pre_filter_check("testkey", 1, None, Some("10.1.1.1")),
+                Err(PreFilterReject::DroppedIp)
+            ));
+        }
+        assert!(engine
+            .pre_filter_check("testkey", 1, None, Some("8.8.8.8"))
+            .is_ok());
     }
 
     #[test]

@@ -24,8 +24,16 @@ pub struct CreateReleaseRequest {
 pub struct UpdateReleaseRequest {
     #[serde(default)]
     pub refs: Vec<CommitRef>,
+    #[serde(default)]
+    pub commits: Vec<ReleaseCommit>,
     #[serde(default, rename = "dateReleased")]
     pub date_released: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ReleaseCommit {
+    #[serde(default)]
+    pub id: String,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +91,8 @@ async fn create_inner(
             "version is required",
         ));
     }
+    crate::queries::check_len("version", &body.version)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     if body.projects.is_empty() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -172,12 +182,13 @@ async fn update_inner(
         return Err(ApiError::not_found("release not found"));
     }
 
-    // First ref's commit becomes the release commit.
+    // sentry-cli lists commits newest first, so the first one is HEAD.
     let commit_sha = body
         .refs
         .first()
         .map(|r| r.commit.as_str())
-        .filter(|sha| !sha.is_empty());
+        .or_else(|| body.commits.first().map(|c| c.id.as_str()))
+        .filter(|sha| !sha.trim().is_empty());
     let info = crate::queries::releases::ReleaseUpsert {
         version: &version,
         commit_sha,
@@ -375,5 +386,40 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert!(release(&state.pool, "v2").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn create_bounds_the_version() {
+        let state = setup().await;
+        for (len, status) in [(201, StatusCode::BAD_REQUEST), (200, StatusCode::CREATED)] {
+            let version = "v".repeat(len);
+            let new = json!({ "version": version, "projects": [1] });
+            assert_eq!(send(&state, "POST", "", new).await.0, status, "{len}");
+            assert_eq!(
+                release(&state.pool, &version).await.is_some(),
+                status == StatusCode::CREATED
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn set_commits_stores_the_head_commit() {
+        let state = setup().await;
+        let new = json!({ "version": "v1", "projects": [1] });
+        assert_eq!(send(&state, "POST", "", new).await.0, StatusCode::CREATED);
+
+        let commits = json!([{ "id": "head", "message": "b" }, { "id": "parent" }]);
+        for (body, expected) in [
+            (json!({ "commits": commits }), "head"),
+            (
+                json!({ "refs": [{ "commit": "ref" }], "commits": commits }),
+                "ref",
+            ),
+            (json!({ "commits": [{ "id": " " }] }), "ref"),
+        ] {
+            assert_eq!(send(&state, "PUT", "/v1", body).await.0, StatusCode::OK);
+            let stored = release(&state.pool, "v1").await.unwrap();
+            assert_eq!(stored.commit_sha.as_deref(), Some(expected));
+        }
     }
 }

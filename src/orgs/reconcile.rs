@@ -291,7 +291,7 @@ mod tests {
         assert!(ms[0].is_personal);
     }
 
-    // Gap 1a: two owners; claim downgrades to member → set_member_role executes.
+    // Gap 1a: two owners; claim downgrades to member → set_member_role_guarded executes.
     #[tokio::test]
     async fn role_sync_downgrade_allowed_with_two_owners() {
         let pool = crate::db::open_test_pool().await;

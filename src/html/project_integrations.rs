@@ -16,6 +16,7 @@ use crate::queries;
 use crate::queries::types::{Integration, ProjectIntegration};
 use crate::queries::ProjectNavCounts;
 use crate::server::AppState;
+use crate::util::crypto::decrypt_secret;
 
 /// Builds the per-project recipient config; `Err` carries the message to render.
 async fn recipient_config(
@@ -51,12 +52,12 @@ async fn recipient_config(
                 .map_err(|e| chrome.flash_err(e))?
                 .ok_or_else(|| chrome.flash_of(flash::INTEGRATION_NOT_FOUND))?;
         if integration.kind == IntegrationKind::Email {
-            // Same resolution as delivery: a secret that won't decrypt falls back to the instance's.
-            let secret = match (&integration.secret, integration.encrypted, &state.encryptor) {
-                (Some(s), true, Some(enc)) => enc.decrypt(s),
-                (Some(s), false, _) => Some(s.clone()),
-                _ => None,
-            };
+            let secret = decrypt_secret(
+                integration.secret.as_deref(),
+                integration.encrypted,
+                state.encryptor.as_deref(),
+            )
+            .map_err(|e| Flash::err(e.into()))?;
             let provider = integration
                 .config
                 .as_deref()
@@ -199,8 +200,9 @@ pub async fn activate(
             form.notify_regressions.is_some(),
             form.min_level.filter(|s| !s.is_empty()).as_deref(),
             form.environment_filter
-                .filter(|s| !s.trim().is_empty())
-                .as_deref(),
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
             config.as_deref(),
             form.notify_threshold.is_some(),
             form.notify_digests.is_some(),
@@ -303,8 +305,9 @@ pub async fn update(
         form.notify_regressions.is_some(),
         form.min_level.filter(|s| !s.is_empty()).as_deref(),
         form.environment_filter
-            .filter(|s| !s.trim().is_empty())
-            .as_deref(),
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
         config.as_deref(),
         form.notify_threshold.is_some(),
         form.notify_digests.is_some(),
@@ -400,14 +403,22 @@ pub async fn test(
         .await;
     }
 
-    let secret = match (
-        &pi.integration_secret,
+    let secret = match decrypt_secret(
+        pi.integration_secret.as_deref(),
         pi.integration_encrypted,
-        &state.encryptor,
+        state.encryptor.as_deref(),
     ) {
-        (Some(s), true, Some(enc)) => enc.decrypt(s),
-        (Some(s), false, _) => Some(s.clone()),
-        _ => None,
+        Ok(s) => s,
+        Err(e) => {
+            return render_page(
+                &state,
+                project_id,
+                Some(Flash::err(chrome.tv1("flash-test-failed", "error", e))),
+                &chrome,
+                scope.org_id,
+            )
+            .await
+        }
     };
 
     let event = crate::notify::NotificationEvent {

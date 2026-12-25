@@ -236,6 +236,7 @@ mod tests {
             release: Some("1.0.0".to_string()),
             environment: Some("production".to_string()),
             server_name: Some("web-01".to_string()),
+            from_localhost: false,
             transaction_name: Some("/api/health".to_string()),
             title: Some("TypeError: null".to_string()),
             title_checked: false,

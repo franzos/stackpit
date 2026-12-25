@@ -321,6 +321,8 @@ pub(super) async fn create_project(
         )));
     }
     let platform = opt_str_arg(args, "platform")?.map(str::trim);
+    crate::queries::check_len("`platform`", platform.unwrap_or_default())
+        .map_err(|e| ToolError::Invalid(e.to_string()))?;
     debug_assert_eq!(target, Target::Org(org_id));
 
     // The DSN this also mints is an ingest credential and is not returned.
@@ -880,6 +882,7 @@ mod tests {
             json!({ "org_id": "not-a-number", "name": "svc" }),
             json!({ "org_id": org }),
             json!({ "org_id": org, "name": "" }),
+            json!({ "org_id": org, "name": "svc", "platform": "p".repeat(201) }),
         ] {
             let err = call(
                 &pool,

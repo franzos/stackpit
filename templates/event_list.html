@@ -157,7 +157,7 @@
                 </td>
                 <td class="truncate-cell"
                     title="{% match event.title %}{% when Some with (t) %}{{ t }}{% when None %}{{ chrome.t("events-untitled") }}{% endmatch %}">
-                <a href="/web/projects/{{ event.project_id }}/events/{{ event.event_id }}/"><bdi>{% match event.title %}{% when Some with (t) %}{{ t }}{% when None %}{{ chrome.t("events-untitled") }}{% endmatch %}</bdi></a>
+                <a href="/web/projects/{{ event.project_id }}/{% if event.item_type.as_str() == "replay_recording" || event.item_type.as_str() == "replay_video" %}replays{% else %}events{% endif %}/{{ event.event_id }}/"><bdi>{% match event.title %}{% when Some with (t) %}{{ t }}{% when None %}{{ chrome.t("events-untitled") }}{% endmatch %}</bdi></a>
             </td>
             <td class="hide-mobile">
               <span class="inline-flex items-center gap-1.5"><span class="type-icon type-icon-{{ event.item_type }}"></span>{{ event.item_type }}</span>

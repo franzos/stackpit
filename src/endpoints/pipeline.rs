@@ -125,7 +125,7 @@ pub fn check_event_filter(state: &AppState, event: &StorableEvent, project_id: u
     false
 }
 
-/// Pre-body checks (rate limits, user-agent blocks, IP blocks) against a
+/// Pre-body checks (user-agent blocks, IP blocks, rate limits) against a
 /// single filter snapshot. Rejects early if anything trips.
 #[allow(clippy::result_large_err)]
 pub fn pre_filter(

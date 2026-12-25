@@ -127,6 +127,18 @@ pub(crate) fn push_org_scope_predicate(
     qb.push("))");
 }
 
+pub(crate) const MAX_NAME_CHARS: usize = 200;
+
+pub(crate) fn check_len(field: &str, value: &str) -> anyhow::Result<()> {
+    if value.chars().count() > MAX_NAME_CHARS {
+        return Err(alerts::InvalidInput(format!(
+            "{field} must be at most {MAX_NAME_CHARS} characters"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use crate::db::{self, sql, DbPool};
@@ -275,6 +287,28 @@ pub(crate) mod test_helpers {
         .await
         .unwrap();
         insert_missing_test_payloads(pool).await;
+    }
+
+    /// Inserts `n` values of one tag; the first 100 have a count of 1000, the rest 1.
+    pub async fn bulk_insert_tag_values(
+        pool: &DbPool,
+        project_id: i64,
+        fingerprint: &str,
+        key: &str,
+        n: i64,
+    ) {
+        sqlx::query(sql!(
+            "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < ?1)
+             INSERT INTO issue_tag_values (project_id, fingerprint, tag_key, tag_value, count)
+             SELECT ?2, ?3, ?4, 'v-' || x, CASE WHEN x <= 100 THEN 1000 ELSE 1 END FROM seq"
+        ))
+        .bind(n)
+        .bind(project_id)
+        .bind(fingerprint)
+        .bind(key)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     /// Inserts the `event_payloads` row for an existing event.

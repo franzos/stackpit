@@ -19,7 +19,7 @@ pub type NavCountsCache = Arc<DashMap<u64, (ProjectNavCounts, Instant)>>;
 /// Nav badges are a display convenience, so 30s trades slight staleness for far fewer full-table aggregations on busy projects.
 const NAV_COUNTS_TTL: Duration = Duration::from_secs(30);
 
-/// Ids above this are never auto-provisioned and are ignored when picking the next id.
+/// Ids above this are never auto-provisioned.
 pub const MAX_AUTO_PROVISION_ID: u64 = (i64::MAX / 2) as u64;
 
 #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
@@ -288,8 +288,14 @@ fn build_list_query(
          ) e ON e.project_id = p.project_id
          LEFT JOIN (
             SELECT project_id, COUNT(*) AS issue_count
-            FROM issues
-            GROUP BY project_id
+            FROM issues",
+    );
+    if let Some(ts) = since {
+        qb.push(" WHERE last_seen >= ");
+        qb.push_bind(ts);
+    }
+    qb.push(
+        " GROUP BY project_id
          ) i ON i.project_id = p.project_id
          LEFT JOIN (
             SELECT project_id, version FROM (
@@ -456,50 +462,27 @@ pub async fn get_org_repos(pool: &crate::db::DbPool, org_id: i64) -> Result<Vec<
         .collect())
 }
 
-/// Per-type event counts; reads only `idx_events_project_type_time`.
-const NAV_TYPE_COUNTS_SQL: &str =
-    "SELECT item_type, COUNT(*) FROM events WHERE project_id = ?1 GROUP BY item_type";
-
-/// Monitor and transaction counts, plus spans/logs/metrics counted up to `?2` rows.
+/// Monitor and transaction counts, plus the badges counted up to `?2` rows.
 const NAV_OTHER_COUNTS_SQL: &str = "SELECT
     (SELECT COUNT(*) FROM events WHERE project_id = ?1 AND monitor_slug IS NOT NULL),
     (SELECT COUNT(DISTINCT transaction_name) FROM transaction_metrics WHERE project_id = ?1),
     (SELECT COUNT(*) FROM (SELECT 1 FROM spans WHERE project_id = ?1 LIMIT ?2) s),
     (SELECT COUNT(*) FROM (SELECT 1 FROM logs WHERE project_id = ?1 LIMIT ?2) l),
-    (SELECT COUNT(*) FROM (SELECT 1 FROM metrics WHERE project_id = ?1 LIMIT ?2) m)";
+    (SELECT COUNT(*) FROM (SELECT 1 FROM metrics WHERE project_id = ?1 LIMIT ?2) m),
+    (SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE project_id = ?1 AND item_type = 'session' LIMIT ?2) x),
+    (SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE project_id = ?1 AND item_type = 'user_report' LIMIT ?2) x),
+    (SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE project_id = ?1 AND item_type = 'client_report' LIMIT ?2) x),
+    (SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE project_id = ?1 AND item_type IN ('profile', 'profile_chunk') LIMIT ?2) x),
+    (SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE project_id = ?1 AND item_type = 'replay_event' LIMIT ?2) x)";
 
-/// Load nav badge counts for a project. Every count is index-only; spans,
-/// logs and metrics stop at [`BoundedCount::CAP`]. A failed read leaves its
-/// counts at zero so the page still renders.
+/// Load nav badge counts for a project. Every count is index-only; all but
+/// monitors and transactions stop at [`BoundedCount::CAP`]. A failed read
+/// leaves the counts at zero so the page still renders.
 pub async fn get_nav_counts(pool: &crate::db::DbPool, project_id: u64) -> ProjectNavCounts {
     let mut counts = ProjectNavCounts {
         label: project_label(pool, project_id).await,
         ..Default::default()
     };
-
-    match sqlx::query(crate::db::dyn_sql(NAV_TYPE_COUNTS_SQL))
-        .bind(project_id as i64)
-        .fetch_all(pool)
-        .await
-    {
-        Ok(rows) => {
-            for row in rows {
-                let item_type: String = row.get(0);
-                let n = row.get::<i64, _>(1) as u64;
-                counts.event_count += n;
-                match item_type.as_str() {
-                    // Individual session updates; `sessions` aggregate items are not counted.
-                    "session" => counts.session_count += n,
-                    "user_report" => counts.user_report_count += n,
-                    "client_report" => counts.client_report_count += n,
-                    "profile" | "profile_chunk" => counts.profile_count += n,
-                    "replay_event" => counts.replay_count += n,
-                    _ => {}
-                }
-            }
-        }
-        Err(e) => tracing::warn!("nav counts for project {project_id}: {e}"),
-    }
 
     match sqlx::query(crate::db::dyn_sql(NAV_OTHER_COUNTS_SQL))
         .bind(project_id as i64)
@@ -513,6 +496,12 @@ pub async fn get_nav_counts(pool: &crate::db::DbPool, project_id: u64) -> Projec
             counts.span_count = BoundedCount::from_limited(row.get(2));
             counts.log_count = BoundedCount::from_limited(row.get(3));
             counts.metric_count = BoundedCount::from_limited(row.get(4));
+            // Individual session updates; `sessions` aggregate items are not counted.
+            counts.session_count = BoundedCount::from_limited(row.get(5));
+            counts.user_report_count = BoundedCount::from_limited(row.get(6));
+            counts.client_report_count = BoundedCount::from_limited(row.get(7));
+            counts.profile_count = BoundedCount::from_limited(row.get(8));
+            counts.replay_count = BoundedCount::from_limited(row.get(9));
         }
         Err(e) => tracing::warn!("nav counts for project {project_id}: {e}"),
     }
@@ -680,6 +669,8 @@ pub async fn create_project(
     name: &str,
     platform: Option<&str>,
 ) -> Result<(u64, String)> {
+    super::check_len("name", name)?;
+    super::check_len("platform", platform.unwrap_or_default())?;
     let mut tx = crate::db::begin_write(pool).await?;
 
     // Serialises id allocation; the key sits outside the org-id range the member guards lock on.
@@ -696,7 +687,8 @@ pub async fn create_project(
             SELECT MAX(project_id) AS id FROM events WHERE project_id <= ?1
          ) AS t"
     ))
-    .bind(MAX_AUTO_PROVISION_ID.cast_signed())
+    // Above MAX_AUTO_PROVISION_ID, so a project claimed at that id can't make every create collide.
+    .bind(i64::MAX / 4 * 3)
     .fetch_one(&mut *tx)
     .await?;
     let max: Option<i64> = row.get(0);
@@ -1169,7 +1161,7 @@ async fn chunked_delete(
 }
 
 /// Chunk-delete a project's high-volume rows (attachments, events, logs,
-/// spans, metrics) outside any transaction, so a following transactional
+/// spans, metrics, issue tags) outside any transaction, so a following transactional
 /// cascade only holds the write lock for the small metadata tables.
 pub(crate) async fn prechunk_project_data(pool: &crate::db::DbPool, pid: i64) -> Result<()> {
     chunked_delete(
@@ -1179,7 +1171,7 @@ pub(crate) async fn prechunk_project_data(pool: &crate::db::DbPool, pid: i64) ->
         pid,
     )
     .await?;
-    for table in ["events", "logs", "spans", "metrics"] {
+    for table in ["events", "logs", "spans", "metrics", "issue_tag_values"] {
         chunked_delete(pool, table, "project_id = ?1", pid).await?;
     }
     Ok(())
@@ -1204,19 +1196,6 @@ mod tests {
 
     const ORG_A: i64 = 1;
     const ORG_B: i64 = 2;
-
-    #[tokio::test]
-    async fn get_nav_counts_includes_event_count() {
-        let pool = open_test_db().await;
-        insert_test_event(&pool, "e1", 1, 100, Some("fp1"), Some("error"), None).await;
-        insert_test_event(&pool, "e2", 1, 200, Some("fp1"), Some("error"), None).await;
-        insert_test_event(&pool, "e3", 1, 300, Some("fp2"), Some("warning"), None).await;
-        insert_test_event(&pool, "e4", 2, 150, Some("fp3"), Some("error"), None).await;
-
-        assert_eq!(get_nav_counts(&pool, 1).await.event_count, 3);
-        assert_eq!(get_nav_counts(&pool, 2).await.event_count, 1);
-        assert_eq!(get_nav_counts(&pool, 3).await.event_count, 0);
-    }
 
     #[tokio::test]
     async fn get_nav_counts_counts_every_badge() {
@@ -1257,18 +1236,17 @@ mod tests {
         insert_test_metric(&pool, 1, 100, 100).await;
 
         let n = get_nav_counts(&pool, 1).await;
-        assert_eq!(n.event_count, 11);
-        assert_eq!(n.session_count, 2);
-        assert_eq!(n.user_report_count, 1);
-        assert_eq!(n.client_report_count, 2);
-        assert_eq!(n.profile_count, 2);
-        assert_eq!(n.replay_count, 1);
-        assert_eq!(n.monitor_count, 1);
-        assert_eq!(n.transaction_count, 2);
         let exact = |count| BoundedCount {
             count,
             capped: false,
         };
+        assert_eq!(n.session_count, exact(2));
+        assert_eq!(n.user_report_count, exact(1));
+        assert_eq!(n.client_report_count, exact(2));
+        assert_eq!(n.profile_count, exact(2));
+        assert_eq!(n.replay_count, exact(1));
+        assert_eq!(n.monitor_count, 1);
+        assert_eq!(n.transaction_count, 2);
         assert_eq!(n.span_count, exact(2));
         assert_eq!(n.log_count, exact(1));
         assert_eq!(n.metric_count, exact(3));
@@ -1354,9 +1332,7 @@ mod tests {
         #[cfg(feature = "sqlite")]
         let plan = {
             seed_sqlite_stat1(&pool, VIRT1_STAT1).await;
-            let mut plan = query_plan(&pool, NAV_TYPE_COUNTS_SQL, bind_type_counts).await;
-            plan.extend(query_plan(&pool, NAV_OTHER_COUNTS_SQL, bind_other_counts).await);
-            plan
+            query_plan(&pool, NAV_OTHER_COUNTS_SQL, bind_other_counts).await
         };
         #[cfg(not(feature = "sqlite"))]
         let plan = {
@@ -1369,9 +1345,7 @@ mod tests {
                 .execute(&mut *tx)
                 .await
                 .unwrap();
-            let mut plan = query_plan(&mut *tx, NAV_TYPE_COUNTS_SQL, bind_type_counts).await;
-            plan.extend(query_plan(&mut *tx, NAV_OTHER_COUNTS_SQL, bind_other_counts).await);
-            plan
+            query_plan(&mut *tx, NAV_OTHER_COUNTS_SQL, bind_other_counts).await
         };
 
         let tables = ["events", "spans", "logs", "metrics", "transaction_metrics"];
@@ -1421,10 +1395,6 @@ mod tests {
             plan.iter().any(|d| d.contains("idx_events_monitor")),
             "{plan:#?}"
         );
-    }
-
-    fn bind_type_counts(q: PlanQuery) -> PlanQuery {
-        q.bind(1i64)
     }
 
     fn bind_other_counts(q: PlanQuery) -> PlanQuery {
@@ -1981,7 +1951,7 @@ mod tests {
             let sql = build_list_query(org_ids, sort, since).into_string();
             let mut q = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
             if let Some(ts) = since {
-                q = q.bind(ts);
+                q = q.bind(ts).bind(ts);
             }
             for id in org_ids {
                 q = q.bind(*id);
@@ -2069,6 +2039,21 @@ mod tests {
         assert_eq!(projects[1].event_count, 0);
         assert_eq!(projects[1].last_seen, None);
         assert_eq!(projects[1].first_seen, Some(now - 86_400 * 30));
+    }
+
+    #[tokio::test]
+    async fn list_projects_counts_issues_seen_in_the_period() {
+        let pool = open_test_db().await;
+        set_project_org(&pool, 1, ORG_A).await;
+        insert_test_issue(&pool, "old", 1, None, None, 100, 200, 1, "unresolved").await;
+        insert_test_issue(&pool, "new", 1, None, None, 100, 900, 1, "unresolved").await;
+
+        for (since, count) in [(Some(500), 1), (None, 2)] {
+            let projects = list_projects(&pool, ORG_A, None, None, since)
+                .await
+                .unwrap();
+            assert_eq!(projects[0].issue_count, count, "since {since:?}");
+        }
     }
 
     #[tokio::test]
@@ -2246,6 +2231,32 @@ mod tests {
         assert_eq!(first, 6);
         let (second, _key) = create_project(&pool, 1, "b", None).await.unwrap();
         assert_eq!(second, 7);
+    }
+
+    #[tokio::test]
+    async fn create_project_continues_past_an_id_at_the_cap() {
+        let pool = open_test_db().await;
+        ensure_project_key(&pool, MAX_AUTO_PROVISION_ID, "capkey")
+            .await
+            .unwrap();
+        for (name, offset) in [("a", 1), ("b", 2)] {
+            let (id, _key) = create_project(&pool, 1, name, None).await.unwrap();
+            assert_eq!(id, MAX_AUTO_PROVISION_ID + offset);
+        }
+    }
+
+    #[tokio::test]
+    async fn create_project_name_and_platform_are_bounded() {
+        let pool = open_test_db().await;
+        let (fits, long) = ("é".repeat(200), "é".repeat(201));
+
+        let err = create_project(&pool, 1, &long, None).await.unwrap_err();
+        assert_eq!(err.to_string(), "name must be at most 200 characters");
+        let err = create_project(&pool, 1, "svc", Some(&long))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "platform must be at most 200 characters");
+        create_project(&pool, 1, &fits, Some(&fits)).await.unwrap();
     }
 
     #[tokio::test]
@@ -2742,6 +2753,18 @@ mod tests {
         let start = Instant::now();
         delete_project(&pool, 1).await.unwrap();
         assert_eq!(count_rows(&pool, "events").await, 0);
+        assert!(start.elapsed() >= Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn tag_rows_are_deleted_in_chunks() {
+        let pool = open_test_db().await;
+        set_project_org(&pool, 1, ORG_A).await;
+        bulk_insert_tag_values(&pool, 1, "fp", "request_id", OVER_ONE_CHUNK).await;
+
+        let start = Instant::now();
+        delete_project(&pool, 1).await.unwrap();
+        assert_eq!(count_rows(&pool, "issue_tag_values").await, 0);
         assert!(start.elapsed() >= Duration::from_millis(100));
     }
 }

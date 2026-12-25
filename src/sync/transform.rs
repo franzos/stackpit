@@ -110,6 +110,7 @@ pub fn to_storable_event(sentry_event: &SentryEvent, project_id: u64) -> Result<
         release,
         environment,
         server_name,
+        from_localhost: false,
         transaction_name,
         title,
         title_checked: true,

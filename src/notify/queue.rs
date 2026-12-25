@@ -6,7 +6,7 @@ use crate::db::DbPool;
 use crate::notify::{NotificationEvent, NotifyRuntime};
 use crate::queries;
 use crate::queries::notify_queue::{QueuedDelivery, STATUS_FAILED, STATUS_PENDING};
-use crate::util::crypto::SecretEncryptor;
+use crate::util::crypto::{decrypt_secret, SecretEncryptor};
 use std::sync::Arc;
 
 pub const INITIAL_BACKOFF_SECS: i64 = 30;
@@ -178,11 +178,12 @@ async fn prepare(ctx: &DrainCtx, item: &QueuedDelivery) -> Result<PreparedAttemp
         }
     }
 
-    let secret = match (&integration.secret, integration.encrypted, &ctx.encryptor) {
-        (Some(s), true, Some(enc)) => enc.decrypt(s),
-        (Some(s), false, _) => Some(s.clone()),
-        _ => None,
-    };
+    let secret = decrypt_secret(
+        integration.secret.as_deref(),
+        integration.encrypted,
+        ctx.encryptor.as_deref(),
+    )
+    .map_err(|e| NotAttempted::Blocked(e.into()))?;
 
     // Only the recipient is re-read - re-gating on min_level/environment_filter would drop the delivery.
     let project_config = queries::integrations::get_project_integration(
@@ -697,6 +698,42 @@ mod tests {
             .last_error
             .as_deref()
             .is_some_and(|e| e.contains("license")));
+    }
+
+    #[tokio::test]
+    async fn undecryptable_secret_blocks_the_retry() {
+        let pool = crate::db::open_test_pool().await;
+        let ctx = ctx_with_project(pool.clone()).await;
+        let id = queries::integrations::create_integration(
+            &ctx.pool,
+            5,
+            "hooks-undecryptable",
+            "webhook",
+            Some("https://hooks.invalid/x"),
+            Some("garbage"),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let payload = serde_json::to_string(&event()).unwrap();
+        q::enqueue(&ctx.pool, 5, 42, id, &payload, "boom", 1000, 1000)
+            .await
+            .unwrap();
+
+        let (reached, sender) = recording_sender();
+        drain_batch(&ctx, || 1000, sender).await;
+        assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let items = q::list_for_org(&ctx.pool, 5, 50).await.unwrap();
+        assert_eq!(items.len(), 1, "the item survives for when the key is back");
+        assert_eq!(items[0].status, STATUS_PENDING);
+        let error = items[0].last_error.as_deref().unwrap();
+        assert!(error.contains("can't be decrypted"), "{error}");
+
+        let replayed = replay_once(&ctx, &items[0]).await.unwrap_err();
+        assert_eq!(replayed, error);
     }
 
     async fn email_integration(ctx: &DrainCtx, name: &str) -> i64 {

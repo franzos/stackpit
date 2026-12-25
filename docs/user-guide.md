@@ -2,7 +2,7 @@
 
 For people using the Stackpit web UI to browse and triage errors. You don't need to install or configure anything; this covers finding your way around the interface. If you run the service, see the [operator guide](./operator-guide.md).
 
-One thing to know up front: Stackpit's UI has no per-user roles. Everyone who signs in sees the same interface and the same buttons, and actions like resolving or deleting an issue affect what everyone else sees. There's no "read-only viewer" mode, so treat resolve, ignore, and delete as shared, not personal.
+One thing to know up front: you're either an owner or a member of an organization. Members are read-only; owners can resolve, ignore and delete issues and change settings, and so can anyone signed in with the admin token. Those actions affect what everyone else sees, so treat them as shared, not personal.
 
 ## Signing in
 

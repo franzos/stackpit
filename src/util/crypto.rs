@@ -131,6 +131,21 @@ pub fn encrypt_secret(
     }
 }
 
+/// `Ok(None)` means no secret is stored.
+pub fn decrypt_secret(
+    stored: Option<&str>,
+    encrypted: bool,
+    enc: Option<&SecretEncryptor>,
+) -> Result<Option<String>, &'static str> {
+    match (stored, encrypted) {
+        (Some(s), true) => enc
+            .and_then(|e| e.decrypt(s))
+            .map(Some)
+            .ok_or("the stored secret can't be decrypted; check STACKPIT_MASTER_KEY"),
+        (s, _) => Ok(s.map(String::from)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +181,26 @@ mod tests {
         let plaintext = enc.decrypt_bytes_with_aad(&blob, &aad).unwrap();
         assert_eq!(hex::encode(plaintext), "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
         assert!(enc.decrypt_bytes_with_aad(&blob, b"wrong-aad").is_none());
+    }
+
+    #[test]
+    fn a_secret_that_does_not_decrypt_is_an_error() {
+        let enc = test_encryptor();
+        let stored = enc.encrypt("tok").unwrap();
+
+        assert_eq!(
+            decrypt_secret(Some(&stored), true, Some(&enc)),
+            Ok(Some("tok".into()))
+        );
+        assert_eq!(
+            decrypt_secret(Some("plain"), false, None),
+            Ok(Some("plain".into()))
+        );
+        assert_eq!(decrypt_secret(None, false, Some(&enc)), Ok(None));
+        assert_eq!(decrypt_secret(None, true, None), Ok(None));
+
+        assert!(decrypt_secret(Some("garbage"), true, Some(&enc)).is_err());
+        assert!(decrypt_secret(Some(&stored), true, None).is_err());
     }
 
     #[test]

@@ -513,4 +513,25 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
         }
     }
+
+    #[tokio::test]
+    async fn repeated_session_error_is_queued_as_errored_once() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        let (state, mut chans) = AppState::for_test(pool);
+        let app = ingest_app(state);
+
+        let uri = format!("/api/1/envelope?sentry_key={VALID_KEY}");
+        let body = "{}\n{\"type\":\"session\"}\n{\"sid\":\"s1\",\"status\":\"ok\",\"errors\":1}\n";
+        let mut errored = Vec::new();
+        for _ in 0..3 {
+            let req = ingest_request(&uri, body);
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            assert_eq!(status, StatusCode::OK);
+            let Ok(crate::writer::WriteMsg::Event(event)) = chans.writer_rx.try_recv() else {
+                panic!("no event queued");
+            };
+            errored.push(event.session_buckets[0].errored);
+        }
+        assert_eq!(errored, [1, 0, 0]);
+    }
 }

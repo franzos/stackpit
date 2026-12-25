@@ -6,6 +6,7 @@ use crate::filter::FilterEngine;
 use crate::html;
 use crate::ingest::auth::{AuthCache, NegativeAuthCache, ProjectCountCache};
 use crate::ingest::failure_limiter::{new_failure_limiter, SharedFailureLimiter};
+use crate::ingest::models::{new_errored_sessions, ErroredSessions};
 use crate::mcp::{GateSpec, McpRuntime};
 use crate::middleware;
 use crate::oidc::client::OidcClient;
@@ -14,7 +15,7 @@ use crate::queries::filters::load_filter_data;
 use crate::util::crypto::SecretEncryptor;
 use crate::util::stats::{DiscardStats, IngestStats};
 use crate::writer::{self, WriterHandle};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::Request;
 use axum::routing::get;
 use axum::{Router, ServiceExt};
@@ -53,6 +54,7 @@ pub struct AppState {
     pub project_count_cache: ProjectCountCache,
     /// Per-IP ingest auth-failure limiter (never counts successful ingest).
     pub ingest_failure_limiter: SharedFailureLimiter,
+    pub errored_sessions: Arc<ErroredSessions>,
     /// Peers trusted to set X-Forwarded-For / X-Real-IP (loopback plus
     /// `server.trusted_proxies`).
     pub trusted_proxies: Arc<crate::util::network::TrustedProxies>,
@@ -132,6 +134,7 @@ impl AppState {
             negative_auth_cache: Arc::new(dashmap::DashMap::new()),
             project_count_cache: Arc::new(parking_lot::Mutex::new(None)),
             ingest_failure_limiter: new_failure_limiter(),
+            errored_sessions: Arc::new(new_errored_sessions()),
             trusted_proxies: Arc::new(
                 crate::util::network::TrustedProxies::parse(&[]).expect("empty list parses"),
             ),
@@ -416,11 +419,13 @@ pub async fn run(config: Config, ingest_only: bool) -> Result<()> {
     );
     crate::background::spawn_wal_checkpoint_task(bg_writer_pool.clone(), bg_cancel.child_token());
     crate::background::spawn_analyze_task(bg_writer_pool.clone(), bg_cancel.child_token());
-    crate::background::spawn_digest_task(
-        bg_writer_pool.clone(),
-        digest_notify_tx,
-        bg_cancel.child_token(),
-    );
+    if !ingest_only {
+        crate::background::spawn_digest_task(
+            bg_writer_pool.clone(),
+            digest_notify_tx,
+            bg_cancel.child_token(),
+        );
+    }
     // OIDC grants / revocation markers / JTI dedupe -- hourly purge.
     crate::background::spawn_oidc_cleanup_task(
         bg_writer_pool.clone(),
@@ -552,19 +557,22 @@ pub async fn run(config: Config, ingest_only: bool) -> Result<()> {
         );
     }
 
-    crate::notify::queue::spawn_notify_queue_drain(
-        crate::notify::queue::DrainCtx {
-            pool: pool.clone(),
-            writer_pool: bg_writer_pool.clone(),
-            encryptor: encryptor.clone(),
-            config: config.clone(),
-            license: license.clone(),
-            runtime: notify_runtime.clone(),
-        },
-        bg_cancel.child_token(),
-    );
+    if !ingest_only {
+        crate::notify::queue::spawn_notify_queue_drain(
+            crate::notify::queue::DrainCtx {
+                pool: pool.clone(),
+                writer_pool: bg_writer_pool.clone(),
+                encryptor: encryptor.clone(),
+                config: config.clone(),
+                license: license.clone(),
+                runtime: notify_runtime.clone(),
+            },
+            bg_cancel.child_token(),
+        );
+    }
 
     let metrics_handle = crate::metrics::install_metrics_recorder();
+    crate::background::spawn_metrics_upkeep(metrics_handle.clone(), bg_cancel.child_token());
     let metrics_scrape_token = metrics_scrape_token(std::env::var("STACKPIT_METRICS_TOKEN").ok())?;
 
     let state = AppState {
@@ -580,6 +588,7 @@ pub async fn run(config: Config, ingest_only: bool) -> Result<()> {
         negative_auth_cache,
         project_count_cache,
         ingest_failure_limiter,
+        errored_sessions: Arc::new(new_errored_sessions()),
         trusted_proxies,
         encryptor,
         ingest_stats,
@@ -606,10 +615,19 @@ pub async fn run(config: Config, ingest_only: bool) -> Result<()> {
     >(NormalizePath::trim_trailing_slash(ingest_router));
 
     let ingest_bind = &config.server.ingest_bind;
-    let ingest_listener = tokio::net::TcpListener::bind(ingest_bind).await?;
+    let ingest_listener = tokio::net::TcpListener::bind(ingest_bind)
+        .await
+        .with_context(|| format!("cannot listen on {ingest_bind}"))?;
 
     if ingest_only {
         tracing::info!("ingestion listening on {ingest_bind} (ingest-only mode)");
+
+        crate::background::spawn_filter_reload(
+            state.pool,
+            state.filter_engine,
+            std::time::Duration::from_secs(60),
+            bg_cancel.child_token(),
+        );
 
         serve_with_shutdown(writer_tx, writer_join, bg_cancel, |tx| {
             let mut ingest_rx = tx.subscribe();
@@ -672,7 +690,9 @@ pub async fn run(config: Config, ingest_only: bool) -> Result<()> {
             .with_state(state);
 
         let admin_bind = &config.server.bind;
-        let admin_listener = tokio::net::TcpListener::bind(admin_bind).await?;
+        let admin_listener = tokio::net::TcpListener::bind(admin_bind)
+            .await
+            .with_context(|| format!("cannot listen on {admin_bind}"))?;
 
         tracing::info!("ingestion listening on {ingest_bind}");
         tracing::info!("admin listening on {admin_bind}");

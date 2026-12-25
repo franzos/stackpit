@@ -71,7 +71,7 @@ pub(super) fn is_plain_http_remote(url: &str) -> bool {
     url.starts_with("http://") && !is_loopback_url(url)
 }
 
-fn is_loopback_url(value: &str) -> bool {
+pub(crate) fn is_loopback_url(value: &str) -> bool {
     let Ok(url) = url::Url::parse(value) else {
         return false;
     };

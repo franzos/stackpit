@@ -246,7 +246,17 @@ const PROJECT_EVENTS_SQL: &str = "SELECT event_id, item_type, project_id, finger
      ORDER BY timestamp DESC \
      LIMIT ?2 OFFSET ?3";
 
-/// List events for a single project, paginated; `all_time_total` comes from the nav-count cache.
+/// Events of a project, every item type.
+pub async fn count_events(pool: &crate::db::DbPool, project_id: u64) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar(sql!("SELECT COUNT(*) FROM events WHERE project_id = ?1"))
+            .bind(project_id as i64)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// List events for a single project, paginated; `all_time_total` comes from [`count_events`].
 pub async fn list_events(
     pool: &crate::db::DbPool,
     project_id: u64,
@@ -413,18 +423,8 @@ pub async fn project_event_histogram(
     let start = histogram_start(now, bucket_secs, bucket_count);
     let start_ts = start.timestamp();
 
-    // bucket_secs is a server-computed integer, safe to inline; everything
-    // caller-influenced is bound.
-    let mut qb: QueryBuilder<crate::db::Db> = QueryBuilder::new("SELECT CAST((timestamp - ");
-    qb.push_bind(start_ts);
-    qb.push(format!(
-        ") / {bucket_secs} AS BIGINT) AS bucket, COUNT(*) FROM events WHERE project_id = "
-    ));
-    qb.push_bind(project_id as i64);
-    qb.push(" AND timestamp >= ");
-    qb.push_bind(start_ts);
-    push_issue_filter_on_events(&mut qb, filter);
-    qb.push(" GROUP BY bucket ORDER BY bucket");
+    let mut qb: QueryBuilder<crate::db::Db> = QueryBuilder::new("");
+    push_project_histogram(&mut qb, project_id, filter, bucket_secs, start_ts);
 
     let rows = qb.build().fetch_all(pool).await?;
 
@@ -446,13 +446,54 @@ pub async fn project_event_histogram(
     Ok(buckets)
 }
 
+fn push_project_histogram(
+    qb: &mut sqlx::QueryBuilder<crate::db::Db>,
+    project_id: u64,
+    filter: &IssueFilter,
+    bucket_secs: i64,
+    start_ts: i64,
+) {
+    // bucket_secs is a server-computed integer, safe to inline; everything
+    // caller-influenced is bound.
+    qb.push("SELECT CAST((timestamp - ");
+    qb.push_bind(start_ts);
+    qb.push(format!(
+        ") / {bucket_secs} AS BIGINT) AS bucket, COUNT(*) FROM events WHERE project_id = "
+    ));
+    qb.push_bind(project_id as i64);
+    qb.push(" AND timestamp >= ");
+    qb.push_bind(start_ts);
+    push_issue_filter_on_events(qb, project_id, filter);
+    qb.push(" GROUP BY bucket ORDER BY bucket");
+}
+
 /// Translate an [`IssueFilter`] onto the `events` table for the histogram.
 /// `level`, `title` and `release` live on the event row itself; `status` and the
-/// tag facet only exist per issue, so they go through the fingerprint.
-fn push_issue_filter_on_events(qb: &mut sqlx::QueryBuilder<crate::db::Db>, filter: &IssueFilter) {
-    if let Some(ref item_type) = filter.item_type {
+/// tag facet only exist per issue, so they go through the fingerprint. `item_type`
+/// joins them there: `idx_events_fingerprint` does not carry it.
+fn push_issue_filter_on_events(
+    qb: &mut sqlx::QueryBuilder<crate::db::Db>,
+    project_id: u64,
+    filter: &IssueFilter,
+) {
+    if filter.status.is_some() || filter.tag.is_some() {
+        qb.push(" AND fingerprint IN (SELECT fingerprint FROM issues WHERE project_id = ");
+        qb.push_bind(project_id as i64);
+        if let Some(ref status) = filter.status {
+            qb.push(" AND status = ");
+            qb.push_bind(status.as_str());
+        }
+        if let Some(ref item_type) = filter.item_type {
+            qb.push(" AND item_type = ");
+            qb.push_bind(item_type.as_str());
+        }
+        qb.push(")");
+    } else if let Some(ref item_type) = filter.item_type {
         qb.push(" AND item_type = ");
         qb.push_bind(item_type.as_str());
+    }
+    if let Some((ref key, ref value)) = filter.tag {
+        super::issues::push_tag_value_filter(qb, project_id, key, value);
     }
     if let Some(ref level) = filter.level {
         qb.push(" AND level = ");
@@ -471,18 +512,6 @@ fn push_issue_filter_on_events(qb: &mut sqlx::QueryBuilder<crate::db::Db>, filte
     if let Some(ref environment) = filter.environment {
         qb.push(" AND environment = ");
         qb.push_bind(environment.as_str());
-    }
-    if let Some(ref status) = filter.status {
-        qb.push(" AND EXISTS (SELECT 1 FROM issues i WHERE i.fingerprint = events.fingerprint AND i.project_id = events.project_id AND i.status = ");
-        qb.push_bind(status.as_str());
-        qb.push(")");
-    }
-    if let Some((ref key, ref value)) = filter.tag {
-        qb.push(" AND EXISTS (SELECT 1 FROM issue_tag_values itv WHERE itv.project_id = events.project_id AND itv.fingerprint = events.fingerprint AND itv.tag_key =");
-        qb.push_bind(key.as_str());
-        qb.push(" AND itv.tag_value = ");
-        qb.push_bind(value.as_str());
-        qb.push(")");
     }
 }
 
@@ -796,6 +825,81 @@ mod tests {
             ),
             1.0
         );
+
+        sqlx::query(
+            "INSERT INTO issue_tag_values (project_id, fingerprint, tag_key, tag_value)
+             VALUES (1, 'fp-open', 'browser', 'Firefox')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let by_tag = filter(|f| f.tag = Some(("browser".to_string(), "Firefox".to_string())));
+        assert_eq!(
+            total(
+                project_event_histogram(&pool, 1, &by_tag, "24h")
+                    .await
+                    .unwrap()
+            ),
+            2.0
+        );
+    }
+
+    #[tokio::test]
+    async fn histogram_by_status_or_tag_reads_the_fingerprint_index() {
+        let pool = open_test_db().await;
+        for insert in [
+            "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < 20000)
+             INSERT INTO events (event_id, item_type, project_id, public_key, timestamp, received_at, fingerprint)
+             SELECT 'h-' || x, CASE x % 4 WHEN 0 THEN 'event' ELSE 'transaction' END,
+                    1 + x % 3, 'testkey', 1000 + x, 1000 + x, CASE x % 4 WHEN 0 THEN 'fp-' || (x % 200) END
+             FROM seq",
+            "INSERT INTO issues (fingerprint, project_id, first_seen, last_seen, event_count, status, item_type)
+             SELECT fingerprint, project_id, MIN(timestamp), MAX(timestamp), COUNT(*),
+                    CASE WHEN fingerprint < 'fp-2' THEN 'resolved' ELSE 'unresolved' END, 'event'
+             FROM events WHERE fingerprint IS NOT NULL GROUP BY fingerprint, project_id",
+            "INSERT INTO issue_tag_values (project_id, fingerprint, tag_key, tag_value)
+             SELECT project_id, fingerprint, 'browser', CASE WHEN fingerprint < 'fp-3' THEN 'a' ELSE 'b' END
+             FROM issues",
+        ] {
+            sqlx::query(insert).execute(&pool).await.unwrap();
+        }
+
+        #[cfg(feature = "sqlite")]
+        let index = "USING COVERING INDEX idx_events_fingerprint";
+        #[cfg(not(feature = "sqlite"))]
+        let index = "idx_events_fingerprint";
+
+        let by_status = IssueFilter {
+            item_type: Some("event".to_string()),
+            status: Some("resolved".to_string()),
+            ..Default::default()
+        };
+        let by_tag = IssueFilter {
+            item_type: Some("event".to_string()),
+            tag: Some(("browser".to_string(), "a".to_string())),
+            ..Default::default()
+        };
+        let mut tx = plan_tx(&pool, &["events", "issues", "issue_tag_values"]).await;
+        for filter in [by_status, by_tag] {
+            let plan = builder_plan(&mut *tx, |qb| {
+                push_project_histogram(qb, 1, &filter, 3600, 1000)
+            })
+            .await;
+            assert!(plan.iter().any(|d| d.contains(index)), "{plan:#?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn count_events_is_per_project() {
+        let pool = open_test_db().await;
+        insert_test_event(&pool, "e1", 1, 100, Some("fp1"), Some("error"), None).await;
+        insert_test_event(&pool, "e2", 1, 200, Some("fp1"), Some("error"), None).await;
+        insert_test_event(&pool, "e3", 1, 300, Some("fp2"), Some("warning"), None).await;
+        insert_test_event(&pool, "e4", 2, 150, Some("fp3"), Some("error"), None).await;
+
+        for (project_id, count) in [(1, 3), (2, 1), (3, 0)] {
+            assert_eq!(count_events(&pool, project_id).await.unwrap(), count);
+        }
     }
 
     #[tokio::test]

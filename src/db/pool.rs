@@ -85,13 +85,14 @@ async fn create_sqlite_pool(
     max_connections: Option<u32>,
     writer: bool,
 ) -> Result<sqlx::SqlitePool> {
+    use anyhow::Context;
     use sqlx::sqlite::{
         SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
     };
     use std::str::FromStr;
 
     let opts = SqliteConnectOptions::from_str(url)?
-        .create_if_missing(true)
+        .create_if_missing(writer)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(std::time::Duration::from_secs(5))
@@ -112,7 +113,8 @@ async fn create_sqlite_pool(
     let pool = SqlitePoolOptions::new()
         .max_connections(max_connections.unwrap_or(4))
         .connect_with(opts)
-        .await?;
+        .await
+        .with_context(|| format!("cannot open {}", path.display()))?;
     secure_sqlite_files(&path);
 
     Ok(pool)
@@ -444,6 +446,17 @@ mod tests {
             let _ = std::fs::remove_file(file);
         }
         assert_eq!(mode, 0o600);
+    }
+
+    #[tokio::test]
+    async fn read_pool_on_a_missing_file_fails_and_creates_nothing() {
+        let db = TempDb::new("missing");
+        let err = create_read_pool(&db.url()).await.unwrap_err();
+        assert!(!db.0.exists());
+        assert!(
+            err.to_string().contains(&db.0.display().to_string()),
+            "{err}"
+        );
     }
 
     #[tokio::test]

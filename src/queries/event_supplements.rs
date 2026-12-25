@@ -5,8 +5,7 @@ use crate::db::sql;
 use crate::db::DbPool;
 
 use super::types::{
-    AttachmentInfo, EventDetail, EventNav, EventSupplements, ExtractedEventData, ProjectRepo,
-    UserReportData,
+    AttachmentInfo, EventDetail, EventNav, EventSupplements, ExtractedEventData, UserReportData,
 };
 
 /// Fetch all supplementary data for an event detail page (nav links,
@@ -58,7 +57,7 @@ pub async fn get_event_supplements(pool: &DbPool, event: &EventDetail) -> Result
         or_warn(
             "project repos",
             &event.event_id,
-            get_project_repos(pool, event.project_id).await,
+            super::projects::get_project_repos(pool, event.project_id).await,
         )
     };
 
@@ -349,30 +348,6 @@ fn extract_user_feedback(payload: &serde_json::Value) -> crate::queries::types::
         comments: str_at(Some(payload), "comments").or_else(|| str_at(fb, "message")),
         event_id: str_at(Some(payload), "event_id").or_else(|| str_at(fb, "associated_event_id")),
     }
-}
-
-async fn get_project_repos(pool: &DbPool, project_id: u64) -> Result<Vec<ProjectRepo>> {
-    let rows = sqlx::query(sql!(
-        "SELECT id, project_id, repo_url, forge_type, forge_type_override, url_template,
-                stack_path_prefix
-         FROM project_repos WHERE project_id = ?1 ORDER BY id"
-    ))
-    .bind(project_id as i64)
-    .fetch_all(pool)
-    .await?;
-
-    Ok(rows
-        .iter()
-        .map(|r| ProjectRepo {
-            id: r.get("id"),
-            project_id: r.get::<i64, _>("project_id") as u64,
-            repo_url: r.get("repo_url"),
-            forge_type: r.get("forge_type"),
-            forge_type_override: r.get("forge_type_override"),
-            url_template: r.get("url_template"),
-            stack_path_prefix: r.get("stack_path_prefix"),
-        })
-        .collect())
 }
 
 #[cfg(test)]

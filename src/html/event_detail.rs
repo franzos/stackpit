@@ -116,6 +116,17 @@ pub async fn handler(
     Ok(render_template(&tmpl))
 }
 
+/// ASCII `filename` first, the exact name as `filename*` (RFC 6266, RFC 8187).
+fn content_disposition(filename: &str) -> String {
+    let ascii = filename.replace(
+        |c: char| !c.is_ascii_alphanumeric() && !" ._()+@-".contains(c),
+        "_",
+    );
+    let encoded =
+        percent_encoding::utf8_percent_encode(filename, percent_encoding::NON_ALPHANUMERIC);
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
 /// Serves an attachment; forces `application/octet-stream` to avoid stored XSS via attacker-set content_type.
 pub async fn download_attachment(
     active: ActiveOrg,
@@ -140,23 +151,20 @@ pub async fn download_attachment(
     )
     .await
     {
-        Ok(Some((data, _content_type))) => {
-            let safe_filename = filename
-                .replace('"', "_")
-                .replace(['\r', '\n', ';', '=', '\\', '/'], "");
-            let disposition = format!("attachment; filename=\"{safe_filename}\"");
-            (
-                [
-                    (
-                        axum::http::header::CONTENT_TYPE,
-                        "application/octet-stream".to_string(),
-                    ),
-                    (axum::http::header::CONTENT_DISPOSITION, disposition),
-                ],
-                data,
-            )
-                .into_response()
-        }
+        Ok(Some((data, _content_type))) => (
+            [
+                (
+                    axum::http::header::CONTENT_TYPE,
+                    "application/octet-stream".to_string(),
+                ),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    content_disposition(&filename),
+                ),
+            ],
+            data,
+        )
+            .into_response(),
         Ok(None) => html_error(StatusCode::NOT_FOUND, "Attachment not found"),
         Err(e) => HtmlError::from(e.context(format!(
             "attachment lookup failed: project {project_id} event {event_id} file {filename}"
@@ -174,13 +182,14 @@ mod tests {
         pool: &crate::db::DbPool,
         project_id: u64,
         event_id: &str,
+        filename: &str,
     ) -> axum::response::Response {
         let (state, _channels) = AppState::for_test(pool.clone());
         download_attachment(
             ActiveOrg::bare(1, None),
             State(state),
             ReadPool(pool.clone()),
-            Path((project_id, event_id.to_string(), "log.txt".to_string())),
+            Path((project_id, event_id.to_string(), filename.to_string())),
         )
         .await
     }
@@ -207,7 +216,7 @@ mod tests {
         .await
         .unwrap();
 
-        let resp = download(&pool, 1, "dl-1").await;
+        let resp = download(&pool, 1, "dl-1", "log.txt").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -215,9 +224,52 @@ mod tests {
         assert_eq!(&body[..], b"bytes");
 
         assert_eq!(
-            download(&pool, 2, "dl-1").await.status(),
+            download(&pool, 2, "dl-1", "log.txt").await.status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn download_names_the_file_in_ascii_and_utf8() {
+        let pool = crate::db::open_test_pool().await;
+        sqlx::query(sql!(
+            "INSERT INTO projects (project_id, name) VALUES (1, 'p')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::queries::test_helpers::insert_test_event(&pool, "dl-1", 1, 1000, None, None, None)
+            .await;
+        for (filename, expected) in [
+            (
+                "log.txt",
+                "attachment; filename=\"log.txt\"; filename*=UTF-8''log%2Etxt",
+            ),
+            (
+                "лог.txt",
+                "attachment; filename=\"___.txt\"; filename*=UTF-8''%D0%BB%D0%BE%D0%B3%2Etxt",
+            ),
+            (
+                "a\"b\r\nX: y.txt",
+                "attachment; filename=\"a_b__X_ y.txt\"; filename*=UTF-8''a%22b%0D%0AX%3A%20y%2Etxt",
+            ),
+        ] {
+            sqlx::query(sql!(
+                "INSERT INTO attachments (event_id, filename, data) VALUES ('dl-1', ?1, ?2)"
+            ))
+            .bind(filename)
+            .bind(b"bytes".as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let resp = download(&pool, 1, "dl-1", filename).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{filename:?}");
+            assert_eq!(
+                resp.headers()[axum::http::header::CONTENT_DISPOSITION],
+                expected
+            );
+        }
     }
 
     #[test]

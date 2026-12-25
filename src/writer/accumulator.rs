@@ -690,6 +690,7 @@ mod tests {
             total,
             crashed,
             errored: 0,
+            errored_sid: None,
             abnormal: 0,
             did: None,
             is_aggregate: false,
@@ -739,8 +740,9 @@ mod tests {
         assert_eq!(d.crashed, 1);
     }
 
-    /// Runs session payloads through the envelope parser into one accumulator.
+    /// Runs session payloads through the envelope parser and the errored-session set into one accumulator.
     fn accumulate_session_payloads(payloads: &[&str]) -> Accumulators {
+        let seen = crate::ingest::models::new_errored_sessions();
         let mut acc = Accumulators::new();
         for (i, payload) in payloads.iter().enumerate() {
             let mut e = StorableEvent::new(
@@ -755,6 +757,7 @@ mod tests {
                 &ItemType::Session,
                 &mut e,
             );
+            crate::ingest::models::count_errored_once(&seen, &mut e.session_buckets);
             acc.accumulate(&e);
         }
         acc
@@ -780,7 +783,7 @@ mod tests {
     fn session_sequences_count_errored_once() {
         type Counts = (u64, u64, u64, u64);
         // The first update of each sequence is the init; counts are (total, errored, crashed, abnormal).
-        let table: [(&[(&str, u64)], Counts); 11] = [
+        let table: [(&[(&str, u64)], Counts); 13] = [
             (&[("ok", 0)], (1, 0, 0, 0)),
             (&[("ok", 0), ("ok", 1)], (1, 1, 0, 0)),
             (
@@ -793,9 +796,11 @@ mod tests {
             (&[("ok", 0), ("crashed", 1)], (1, 0, 1, 0)),
             (&[("ok", 0), ("abnormal", 0)], (1, 0, 0, 1)),
             (&[("ok", 0), ("ok", 1), ("crashed", 2)], (1, 1, 1, 0)),
-            // Accepted limits of counting without per-session state.
-            (&[("ok", 0), ("ok", 1), ("unhandled", 1)], (1, 2, 0, 0)),
-            (&[("ok", 0), ("exited", 2)], (1, 0, 0, 0)),
+            // Browser SDKs repeat an update after a deferred first send and on `setUser`.
+            (&[("ok", 0), ("ok", 1), ("ok", 1), ("ok", 1)], (1, 1, 0, 0)),
+            (&[("ok", 1), ("ok", 1)], (1, 1, 0, 0)),
+            (&[("ok", 0), ("ok", 1), ("unhandled", 1)], (1, 1, 0, 0)),
+            (&[("ok", 0), ("exited", 2)], (1, 1, 0, 0)),
         ];
         for (updates, expected) in table {
             let payloads: Vec<String> = updates
@@ -892,6 +897,7 @@ mod tests {
             total: u64::MAX,
             crashed: u64::MAX,
             errored: 1,
+            errored_sid: None,
             abnormal: 1,
             did: None,
             is_aggregate: true,

@@ -149,18 +149,19 @@ pub async fn create_org_invite(
     Path(path_org_id): Path<i64>,
     Form(form): Form<CreateInviteForm>,
 ) -> impl IntoResponse {
-    let (iss, sub) = match opt_auth.as_ref().map(|e| &e.0) {
-        Some(AuthContext::User { iss, sub, .. }) => (iss.as_str(), sub.as_str()),
-        _ => return StatusCode::FORBIDDEN.into_response(),
-    };
-
-    let user = match users::find_by_iss_sub(&state.pool, iss, sub).await {
-        Ok(Some(u)) => u,
-        Ok(None) => return StatusCode::FORBIDDEN.into_response(),
-        Err(e) => {
-            tracing::error!("find_by_iss_sub failed in create_org_invite: {e:#}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let created_by = match opt_auth.as_ref().map(|e| &e.0) {
+        Some(AuthContext::User { iss, sub, .. }) => {
+            match users::find_by_iss_sub(&state.pool, iss, sub).await {
+                Ok(Some(u)) => Some(u.user_id),
+                Ok(None) => return StatusCode::FORBIDDEN.into_response(),
+                Err(e) => {
+                    tracing::error!("find_by_iss_sub failed in create_org_invite: {e:#}");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
         }
+        _ if active_org.role.is_none() => None,
+        _ => return StatusCode::FORBIDDEN.into_response(),
     };
 
     // Owner of the PATH org (not the active org; IDOR prevention) and native
@@ -181,7 +182,7 @@ pub async fn create_org_invite(
         path_org_id,
         role,
         email,
-        user.user_id,
+        created_by,
         ttl_secs,
     )
     .await
@@ -268,22 +269,20 @@ pub async fn set_org_slug(
 ) -> impl IntoResponse {
     let is_superuser = active_org.role.is_none();
 
-    let (iss, sub) = match opt_auth.as_ref().map(|e| &e.0) {
-        Some(AuthContext::User { iss, sub, .. }) => (iss.as_str(), sub.as_str()),
-        _ => return StatusCode::FORBIDDEN.into_response(),
-    };
-
-    let user = match users::find_by_iss_sub(&state.pool, iss, sub).await {
-        Ok(Some(u)) => u,
-        Ok(None) => return StatusCode::FORBIDDEN.into_response(),
-        Err(e) => {
-            tracing::error!("find_by_iss_sub failed in set_org_slug: {e:#}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
     // Verify caller owns the PATH org (not the active org; IDOR prevention).
     if !is_superuser {
+        let (iss, sub) = match opt_auth.as_ref().map(|e| &e.0) {
+            Some(AuthContext::User { iss, sub, .. }) => (iss.as_str(), sub.as_str()),
+            _ => return StatusCode::FORBIDDEN.into_response(),
+        };
+        let user = match users::find_by_iss_sub(&state.pool, iss, sub).await {
+            Ok(Some(u)) => u,
+            Ok(None) => return StatusCode::FORBIDDEN.into_response(),
+            Err(e) => {
+                tracing::error!("find_by_iss_sub failed in set_org_slug: {e:#}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
         match is_current_owner(&state.pool, user.user_id, path_org_id).await {
             Ok(true) => {}
             Ok(false) => return StatusCode::FORBIDDEN.into_response(),
@@ -591,7 +590,9 @@ pub async fn create_org(
         .unwrap_or(name);
     let slug = slugify(slug_src);
 
-    create_native_org(&state.writer_pool, user.user_id, &slug, name).await?;
+    if let Err(e) = create_native_org(&state.writer_pool, user.user_id, &slug, name).await {
+        return Ok(org_error(StatusCode::BAD_REQUEST, &e));
+    }
     Ok(Redirect::to("/web/organizations").into_response())
 }
 
@@ -1233,6 +1234,44 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn admin_token_can_invite_and_rename() {
+        let pool = crate::db::open_test_pool().await;
+        let (state, _channels) = AppState::for_test(pool.clone());
+        let org = crate::queries::projects::upsert_organization(&pool, "synced", None)
+            .await
+            .unwrap() as i64;
+        let auth = || Some(Extension(AuthContext::Admin));
+        let active = || ActiveOrg::bare(SYSTEM_ORG_ID, None);
+
+        let invited = create_org_invite(
+            State(state.clone()),
+            active(),
+            auth(),
+            Path(org),
+            Form(serde_urlencoded::from_str("role=owner").unwrap()),
+        )
+        .await
+        .into_response();
+        assert_eq!(invited.status(), StatusCode::OK);
+        assert_eq!(list_org_invites(&pool, org).await.unwrap().len(), 1);
+
+        let renamed = set_org_slug(
+            State(state),
+            active(),
+            auth(),
+            Chrome(chrome(&langid!("en"))),
+            Path(org),
+            Form(RenameSlugForm {
+                slug: "renamed".into(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(renamed.status(), StatusCode::SEE_OTHER);
+        assert_eq!(get_org(&pool, org).await.unwrap().unwrap().slug, "renamed");
+    }
+
     // Native creation is refused with the localized message once the licence's
     // org cap is reached, and allowed again when the licence lifts it.
     #[tokio::test]
@@ -1301,6 +1340,45 @@ mod tests {
         assert_eq!(
             count_user_native_orgs(&pool, user.user_id).await.unwrap(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn create_org_with_an_oversized_name_is_400() {
+        let pool = crate::db::open_test_pool().await;
+        let (state, _channels) = AppState::for_test(pool.clone());
+        let iss = "https://idp.test";
+        let user = users::upsert_from_oidc(&pool, iss, "long-name", None, None)
+            .await
+            .unwrap();
+        let resp = create_org(
+            State(state),
+            ActiveOrg::bare(SYSTEM_ORG_ID, Some(Role::Member)),
+            Some(Extension(AuthContext::User {
+                iss: iss.into(),
+                sub: "long-name".into(),
+                principal_id: stackpit_auth::PrincipalId::Session(uuid::Uuid::new_v4()),
+            })),
+            Chrome(chrome(&langid!("en"))),
+            Form(CreateOrgForm {
+                name: "n".repeat(201),
+                slug: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("name must be at most 200 characters"),
+            "{body}"
+        );
+        assert_eq!(
+            count_user_native_orgs(&pool, user.user_id).await.unwrap(),
+            0
         );
     }
 }

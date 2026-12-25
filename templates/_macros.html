@@ -102,29 +102,29 @@
         <span>{{ chrome.t("nav-monitors") }}</span><span class="sidebar-count">{{ nav.monitor_count }}</span>
       </a>
     {% endif %}
-    {% if nav.profile_count > 0 %}
+    {% if nav.profile_count.count > 0 %}
       <a href="/web/projects/{{ project_id }}/profiles/"
          class="sidebar-link{% if active == "profiles" %} sidebar-link-active{% endif %}">
-        <span>{{ chrome.t("nav-profiles") }}</span><span class="sidebar-count">{{ nav.profile_count }}</span>
+        <span>{{ chrome.t("nav-profiles") }}</span>{% call bounded_count(chrome, nav.profile_count) %}{% endcall %}
       </a>
     {% endif %}
     <a href="/web/projects/{{ project_id }}/replays/"
        class="sidebar-link{% if active == "replays" %} sidebar-link-active{% endif %}">
-      <span>{{ chrome.t("nav-replays") }}</span>{% if nav.replay_count > 0 %}<span class="sidebar-count">{{ nav.replay_count }}</span>{% endif %}
+      <span>{{ chrome.t("nav-replays") }}</span>{% call bounded_count(chrome, nav.replay_count) %}{% endcall %}
     </a>
     <a href="/web/projects/{{ project_id }}/health/"
        class="sidebar-link{% if active == "health" %} sidebar-link-active{% endif %}">
-      <span>{{ chrome.t("nav-health") }}</span>{% if nav.session_count > 0 %}<span class="sidebar-count">{{ nav.session_count }}</span>{% endif %}
+      <span>{{ chrome.t("nav-health") }}</span>{% call bounded_count(chrome, nav.session_count) %}{% endcall %}
     </a>
-    {% if nav.user_report_count > 0 %}
+    {% if nav.user_report_count.count > 0 %}
       <a href="/web/projects/{{ project_id }}/user-reports/"
          class="sidebar-link{% if active == "user_reports" %} sidebar-link-active{% endif %}">
-        <span>{{ chrome.t("nav-user-reports") }}</span><span class="sidebar-count">{{ nav.user_report_count }}</span>
+        <span>{{ chrome.t("nav-user-reports") }}</span>{% call bounded_count(chrome, nav.user_report_count) %}{% endcall %}
       </a>
     {% endif %}
     <a href="/web/projects/{{ project_id }}/client-reports/"
        class="sidebar-link{% if active == "client_reports" %} sidebar-link-active{% endif %}">
-      <span>{{ chrome.t("nav-client-reports") }}</span>{% if nav.client_report_count > 0 %}<span class="sidebar-count">{{ nav.client_report_count }}</span>{% endif %}
+      <span>{{ chrome.t("nav-client-reports") }}</span>{% call bounded_count(chrome, nav.client_report_count) %}{% endcall %}
     </a>
     <a href="/web/projects/{{ project_id }}/settings/"
        class="sidebar-link{% if active == "settings" %} sidebar-link-active{% endif %}">

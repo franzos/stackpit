@@ -14,7 +14,7 @@ use crate::endpoints::{
 };
 use crate::ingest::auth::{extract_from_dsn, SentryAuth};
 use crate::ingest::envelope;
-use crate::ingest::models::{StorableAttachment, StorableEvent};
+use crate::ingest::models::{count_errored_once, StorableAttachment, StorableEvent};
 use crate::server::AppState;
 
 /// Most of a body that is read before a key has been accepted.
@@ -121,6 +121,8 @@ pub async fn handle(
             filtered += 1;
             continue;
         }
+        // Not in the writer: a retried batch would find its own marks and lose the count.
+        count_errored_once(&state.errored_sessions, &mut event.session_buckets);
 
         // Sentry's spec ties attachments to the envelope-level event_id.
         // If there's an explicit ID, only the matching event gets them.

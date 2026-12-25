@@ -328,7 +328,7 @@ fn default_refresh_token_max_ttl() -> u64 {
 ///
 /// Accepts JWTs signed with an algorithm the IdP's discovery advertises,
 /// verified against its JWKS; opaque tokens fall through to introspection.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct McpConfig {
     pub audience: Option<String>,
     /// Falls back to discovery's `introspection_endpoint` when unset.
@@ -401,6 +401,22 @@ fn default_jwks_cache_ttl() -> u64 {
 }
 fn default_bearer_cache_max_ttl() -> u64 {
     30
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            audience: None,
+            introspection_url: None,
+            jwks_url: None,
+            jwks_cache_ttl_secs: default_jwks_cache_ttl(),
+            introspection_client_id: None,
+            introspection_client_secret: None,
+            introspection_cache_ttl_secs: default_introspection_cache_ttl(),
+            cache_max_ttl_secs: default_bearer_cache_max_ttl(),
+            allowed_origins: Vec::new(),
+        }
+    }
 }
 
 impl Default for ServerConfig {
@@ -967,6 +983,14 @@ mod tests {
         assert_eq!(from_empty.filter.max_native_orgs_per_user, 10);
         assert_eq!(FilterConfig::default().max_projects, DEFAULT_MAX_PROJECTS);
         assert_eq!(Config::default().filter.max_projects, DEFAULT_MAX_PROJECTS);
+    }
+
+    #[test]
+    fn mcp_ttl_defaults_hold_when_table_absent() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.auth.mcp.jwks_cache_ttl_secs, 86400);
+        assert_eq!(cfg.auth.mcp.introspection_cache_ttl_secs, 60);
+        assert_eq!(cfg.auth.mcp.cache_max_ttl_secs, 30);
     }
 
     #[test]

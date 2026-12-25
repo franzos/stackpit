@@ -25,6 +25,7 @@ fn make_event(event_id: &str, project_id: u64, fingerprint: &str) -> StorableEve
         release: Some("1.0.0".to_string()),
         environment: Some("production".to_string()),
         server_name: None,
+        from_localhost: false,
         transaction_name: None,
         title: Some(format!("test error {event_id}")),
         title_checked: false,
@@ -105,9 +106,9 @@ async fn ingest_event_then_query_back() {
     );
 
     let page = stackpit::queries::types::Page::new(None, None);
-    let total = stackpit::queries::projects::get_nav_counts(&pool, 1)
+    let total = stackpit::queries::events::count_events(&pool, 1)
         .await
-        .event_count as i64;
+        .unwrap();
     let events = stackpit::queries::events::list_events(&pool, 1, &page, total)
         .await
         .unwrap();

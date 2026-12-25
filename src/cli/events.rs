@@ -1,5 +1,6 @@
 use crate::queries;
 use crate::queries::types::{EventFilter, Page};
+use crate::util::encoding::strip_control;
 use anyhow::Result;
 
 pub async fn run(pool: &crate::db::DbPool, project_id: Option<u64>, limit: u32) -> Result<()> {
@@ -25,7 +26,7 @@ pub async fn run(pool: &crate::db::DbPool, project_id: Option<u64>, limit: u32) 
 
     for e in events {
         let level = e.level.as_deref().unwrap_or("-");
-        let title = e.title.as_deref().unwrap_or("-");
+        let title = strip_control(e.title.as_deref().unwrap_or("-"));
         let title_truncated: String = title.chars().take(60).collect();
 
         println!(

@@ -19,7 +19,7 @@ pub async fn sync_attachments(
     }
 
     println!(
-        "[{}] checking attachments for {} event(s)...",
+        "[{}] checking attachments for {} event(s), at most the newest 1,000 without attachments...",
         project.slug,
         event_ids.len()
     );
@@ -36,7 +36,7 @@ pub async fn sync_attachments(
         {
             Ok(a) => a,
             Err(e) => {
-                tracing::debug!("failed to list attachments for {event_id}: {e}");
+                tracing::warn!("failed to list attachments for {event_id}: {e}");
                 continue;
             }
         };

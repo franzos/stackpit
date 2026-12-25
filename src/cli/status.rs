@@ -149,7 +149,7 @@ pub async fn run(config: &Config) -> Result<()> {
         Ok(p) => p,
         Err(e) => {
             println!();
-            println!("\x1b[31m  Could not connect to database: {e}\x1b[0m");
+            println!("\x1b[31m  Could not connect to database: {e:#}\x1b[0m");
             return Ok(());
         }
     };

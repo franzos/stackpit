@@ -27,9 +27,10 @@ FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
     && useradd --system --no-create-home --uid 10001 stackpit
 WORKDIR /app
-COPY --from=builder /app/target/release/stackpit /app/stackpit
+# Outside /app: a volume mounted there keeps its first copy of the binary across pulls.
+COPY --from=builder /app/target/release/stackpit /usr/local/bin/stackpit
 # The envelope, zip and minidump parsers handle untrusted bytes; keep them off root.
-RUN chown stackpit:stackpit /app
+RUN ln -s /usr/local/bin/stackpit /app/stackpit && chown stackpit:stackpit /app
 USER stackpit
 EXPOSE 3000 3001
 
@@ -41,4 +42,4 @@ EXPOSE 3000 3001
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
   CMD curl -sf http://localhost:3001/health || exit 1
 
-CMD ["./stackpit", "serve"]
+CMD ["stackpit", "serve"]

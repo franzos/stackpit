@@ -22,9 +22,9 @@ Source links are not an integration and are never gated. Stackpit still detects 
 - A commercial license that includes the `integrations` feature, activated at `/web/admin/license`.
 - For Slack: an incoming-webhook URL from your Slack workspace.
 - For webhooks: a reachable HTTPS endpoint. Stackpit refuses URLs that resolve to private or internal addresses, and pins the resolved address for the actual request.
-- For trackers: the tracker's base URL, an API token with permission to open issues, and the target - `owner`/`repo` for GitHub and Forgejo, or the numeric project id for GitLab.
+- For trackers: the tracker's base URL and an API token with permission to open issues. For Forgejo and GitLab that's the plain URL (`https://git.example.com`), without the API path. The target repository comes from the repositories configured on the project.
 
-Storing a Slack token, webhook secret, or tracker token requires a master key (`STACKPIT_MASTER_KEY`), or Stackpit refuses to save it rather than writing the credential in plaintext. See [secret encryption](../operator-guide.md#secret-encryption).
+Storing a webhook secret or tracker token requires a master key (`STACKPIT_MASTER_KEY`), or Stackpit refuses to save it rather than writing the credential in plaintext. See [secret encryption](../operator-guide.md#secret-encryption).
 
 ## Setting one up
 

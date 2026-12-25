@@ -32,17 +32,17 @@ pub async fn list_spans(
     let since = since_bound(since_ts);
     let total = match (since_ts, all_time_total) {
         (None, Some(total)) => total,
-        _ => BoundedCount {
-            count: sqlx::query(sql!(
-                "SELECT COUNT(*) FROM spans WHERE project_id = ?1 AND timestamp >= ?2"
+        _ => BoundedCount::from_limited(
+            sqlx::query(sql!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM spans WHERE project_id = ?1 AND timestamp >= ?2 LIMIT ?3) s"
             ))
             .bind(project_id as i64)
             .bind(since)
+            .bind((BoundedCount::CAP + 1) as i64)
             .fetch_one(pool)
             .await?
-            .get::<i64, _>(0) as u64,
-            capped: false,
-        },
+            .get(0),
+        ),
     };
 
     let rows = sqlx::query(crate::db::dyn_sql(SPANS_PAGE_SQL))
@@ -1747,6 +1747,24 @@ mod tests {
 
         let counted = list_spans(&pool, 1, &page, None, None).await.unwrap();
         assert_eq!(counted.total, 2);
+    }
+
+    #[tokio::test]
+    async fn list_spans_caps_a_windowed_total() {
+        let pool = crate::queries::test_helpers::open_test_db().await;
+        sqlx::query(
+            "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < 10005)
+             INSERT INTO spans (span_id, project_id, public_key, timestamp)
+             SELECT 's-' || x, 1, 'testkey', 1000 + x FROM seq",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let page = Page::new(Some(0), Some(25));
+        let windowed = list_spans(&pool, 1, &page, Some(500), None).await.unwrap();
+        assert_eq!(windowed.total, BoundedCount::CAP + 1);
+        assert!(windowed.total_capped);
     }
 
     // The spans page had no window at all and read the whole table; all three of

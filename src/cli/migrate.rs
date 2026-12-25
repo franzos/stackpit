@@ -14,6 +14,13 @@ const CLIENT_REPORT_BACKFILL_KEY: &str = "backfill:client_report_outcomes";
 
 /// Apply every pending migration, then compact and re-analyse the database.
 pub async fn run(database_url: &str) -> Result<()> {
+    #[cfg(all(feature = "sqlite", not(feature = "postgres")))]
+    {
+        let opts: sqlx::sqlite::SqliteConnectOptions = database_url.parse()?;
+        let path = std::path::absolute(opts.get_filename())?;
+        println!("migrating {}", path.display());
+    }
+
     let pool = db::create_migration_pool(database_url).await?;
 
     db::run_migrations_unchecked(&pool).await?;

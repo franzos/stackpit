@@ -151,7 +151,7 @@ pub async fn org_by_ext(pool: &DbPool, ext_iss: &str, ext_org_id: &str) -> Resul
     Ok(row.map(|r| r.get("org_id")))
 }
 
-// DO NOTHING: never overwrites existing role; use set_member_role for that.
+// DO NOTHING: never overwrites existing role; use set_member_role_guarded for that.
 pub async fn add_member<'e, E>(executor: E, user_id: i64, org_id: i64, role: Role) -> Result<()>
 where
     E: sqlx::Executor<'e, Database = crate::db::Db>,
@@ -166,29 +166,6 @@ where
     .bind(role.as_str())
     .bind(now)
     .execute(executor)
-    .await?;
-    Ok(())
-}
-
-pub async fn set_member_role(pool: &DbPool, user_id: i64, org_id: i64, role: Role) -> Result<()> {
-    sqlx::query(sql!(
-        "UPDATE organization_members SET role = ?1 WHERE user_id = ?2 AND org_id = ?3"
-    ))
-    .bind(role.as_str())
-    .bind(user_id)
-    .bind(org_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-pub async fn remove_member(pool: &DbPool, user_id: i64, org_id: i64) -> Result<()> {
-    sqlx::query(sql!(
-        "DELETE FROM organization_members WHERE user_id = ?1 AND org_id = ?2"
-    ))
-    .bind(user_id)
-    .bind(org_id)
-    .execute(pool)
     .await?;
     Ok(())
 }
@@ -285,7 +262,7 @@ pub async fn create_invite(
     org_id: i64,
     role: Role,
     email: Option<&str>,
-    created_by: i64,
+    created_by: Option<i64>,
     ttl_secs: i64,
 ) -> Result<String> {
     if org_id == SYSTEM_ORG_ID {
@@ -489,42 +466,52 @@ pub async fn member_role(pool: &DbPool, user_id: i64, org_id: i64) -> Result<Opt
     Ok(row.map(|r| Role::parse(&r.get::<String, _>("role"))))
 }
 
-pub async fn remove_member_guarded(pool: &DbPool, user_id: i64, org_id: i64) -> Result<u64> {
-    // Postgres advisory lock serializes concurrent owner removals per org; the COUNT subquery alone is not atomic under READ COMMITTED.
+/// `guarded` binds (user_id, org_id). Pending invites go too: an ex-owner could accept their own.
+async fn revoke_membership(
+    pool: &DbPool,
+    user_id: i64,
+    org_id: i64,
+    guarded: &'static str,
+) -> Result<u64> {
+    let mut tx = crate::db::begin_write(pool).await?;
+    // Serializes owner changes per org; the COUNT subquery alone is not atomic under READ COMMITTED.
     #[cfg(not(feature = "sqlite"))]
-    let affected = {
-        let mut tx = pool.begin().await?;
-        sqlx::query(sql!("SELECT pg_advisory_xact_lock(?1)"))
-            .bind(org_id)
-            .execute(&mut *tx)
-            .await?;
-        let res = sqlx::query(sql!(
-            "DELETE FROM organization_members \
-             WHERE user_id = ?1 AND org_id = ?2 \
-             AND NOT (role = 'owner' AND \
-                      (SELECT COUNT(*) FROM organization_members WHERE org_id = ?2 AND role = 'owner') <= 1)"
+    sqlx::query(sql!("SELECT pg_advisory_xact_lock(?1)"))
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await?;
+    let n = sqlx::query(guarded)
+        .bind(user_id)
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n > 0 {
+        sqlx::query(sql!(
+            "DELETE FROM invites WHERE created_by = ?1 AND org_id = ?2 AND accepted_at IS NULL"
         ))
         .bind(user_id)
         .bind(org_id)
         .execute(&mut *tx)
         .await?;
-        let n = res.rows_affected();
-        tx.commit().await?;
-        n
-    };
-    #[cfg(feature = "sqlite")]
-    let affected = sqlx::query(sql!(
-        "DELETE FROM organization_members \
-         WHERE user_id = ?1 AND org_id = ?2 \
-         AND NOT (role = 'owner' AND \
-                  (SELECT COUNT(*) FROM organization_members WHERE org_id = ?2 AND role = 'owner') <= 1)"
-    ))
-    .bind(user_id)
-    .bind(org_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    Ok(affected)
+    }
+    tx.commit().await?;
+    Ok(n)
+}
+
+pub async fn remove_member_guarded(pool: &DbPool, user_id: i64, org_id: i64) -> Result<u64> {
+    revoke_membership(
+        pool,
+        user_id,
+        org_id,
+        sql!(
+            "DELETE FROM organization_members \
+             WHERE user_id = ?1 AND org_id = ?2 \
+             AND NOT (role = 'owner' AND \
+                      (SELECT COUNT(*) FROM organization_members WHERE org_id = ?2 AND role = 'owner') <= 1)"
+        ),
+    )
+    .await
 }
 
 pub async fn set_member_role_guarded(
@@ -544,41 +531,18 @@ pub async fn set_member_role_guarded(
         .await?;
         return Ok(res.rows_affected());
     }
-    // Postgres advisory lock serializes concurrent owner demotions per org; the COUNT subquery alone is not atomic under READ COMMITTED.
-    #[cfg(not(feature = "sqlite"))]
-    let affected = {
-        let mut tx = pool.begin().await?;
-        sqlx::query(sql!("SELECT pg_advisory_xact_lock(?1)"))
-            .bind(org_id)
-            .execute(&mut *tx)
-            .await?;
-        let res = sqlx::query(sql!(
+    revoke_membership(
+        pool,
+        user_id,
+        org_id,
+        sql!(
             "UPDATE organization_members SET role = 'member' \
              WHERE user_id = ?1 AND org_id = ?2 \
              AND NOT (role = 'owner' AND \
                       (SELECT COUNT(*) FROM organization_members WHERE org_id = ?2 AND role = 'owner') <= 1)"
-        ))
-        .bind(user_id)
-        .bind(org_id)
-        .execute(&mut *tx)
-        .await?;
-        let n = res.rows_affected();
-        tx.commit().await?;
-        n
-    };
-    #[cfg(feature = "sqlite")]
-    let affected = sqlx::query(sql!(
-        "UPDATE organization_members SET role = 'member' \
-         WHERE user_id = ?1 AND org_id = ?2 \
-         AND NOT (role = 'owner' AND \
-                  (SELECT COUNT(*) FROM organization_members WHERE org_id = ?2 AND role = 'owner') <= 1)"
-    ))
-    .bind(user_id)
-    .bind(org_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    Ok(affected)
+        ),
+    )
+    .await
 }
 
 pub struct InviteRow {
@@ -916,6 +880,8 @@ pub async fn create_native_org(
     slug: &str,
     name: &str,
 ) -> Result<i64> {
+    super::check_len("name", name)?;
+    super::check_len("slug", slug)?;
     let ins = sql!(
         "INSERT INTO organizations \
                (slug, name, created_by, is_personal, role_sync) \
@@ -971,6 +937,7 @@ pub async fn rename_org_slug(pool: &DbPool, org_id: i64, requested: &str) -> Res
         anyhow::bail!("slug cannot be empty");
     }
     let slug = slugify(trimmed);
+    super::check_len("slug", &slug)?;
 
     let existing = sqlx::query(sql!("SELECT org_id FROM organizations WHERE slug = ?1"))
         .bind(&slug)
@@ -1376,22 +1343,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_member_role_changes_role() {
-        let pool = crate::db::open_test_pool().await;
-        let u = crate::queries::users::upsert_from_oidc(&pool, "iss", "sub-setrole", None, None)
-            .await
-            .unwrap();
-        let org_id = ensure_personal_org(&pool, u.user_id).await.unwrap();
-
-        set_member_role(&pool, u.user_id, org_id, Role::Member)
-            .await
-            .unwrap();
-
-        let ms = list_memberships(&pool, u.user_id).await.unwrap();
-        assert_eq!(ms[0].role, "member");
-    }
-
-    #[tokio::test]
     async fn count_owners_counts_correctly() {
         let pool = crate::db::open_test_pool().await;
         let u1 = crate::queries::users::upsert_from_oidc(&pool, "iss", "sub-cnt-a", None, None)
@@ -1416,7 +1367,9 @@ mod tests {
             .unwrap();
         assert_eq!(count_owners(&pool, org_id).await.unwrap(), 2);
 
-        remove_member(&pool, u2.user_id, org_id).await.unwrap();
+        remove_member_guarded(&pool, u2.user_id, org_id)
+            .await
+            .unwrap();
         assert_eq!(count_owners(&pool, org_id).await.unwrap(), 1);
     }
 
@@ -1497,6 +1450,43 @@ mod tests {
         assert!(
             !role_sync_enabled(&pool, org_id).await.unwrap(),
             "native orgs must set role_sync = 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_org_name_and_slug_are_bounded() {
+        let pool = crate::db::open_test_pool().await;
+        let u = crate::queries::users::upsert_from_oidc(&pool, "iss", "sub-long", None, None)
+            .await
+            .unwrap();
+        let (fits, long) = ("a".repeat(200), "a".repeat(201));
+
+        let err = create_native_org(&pool, u.user_id, "ok", &long)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "name must be at most 200 characters");
+        let err = create_native_org(&pool, u.user_id, &long, "ok")
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "slug must be at most 200 characters");
+        create_native_org(&pool, u.user_id, &fits, &"é".repeat(200))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn renamed_slug_is_bounded() {
+        let pool = crate::db::open_test_pool().await;
+        let org_id = insert_native_org(&pool, "short").await;
+        let err = rename_org_slug(&pool, org_id, &"a".repeat(201))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "slug must be at most 200 characters");
+        assert_eq!(
+            rename_org_slug(&pool, org_id, &"a".repeat(200))
+                .await
+                .unwrap(),
+            RenameOutcome::Renamed
         );
     }
 
@@ -1614,9 +1604,16 @@ mod tests {
         let u = crate::queries::users::upsert_from_oidc(&pool, "iss", "sub-inv-sys", None, None)
             .await
             .unwrap();
-        let err = create_invite(&pool, SYSTEM_ORG_ID, Role::Member, None, u.user_id, 3600)
-            .await
-            .unwrap_err();
+        let err = create_invite(
+            &pool,
+            SYSTEM_ORG_ID,
+            Role::Member,
+            None,
+            Some(u.user_id),
+            3600,
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("system org"),
             "expected system-org rejection, got: {err}"
@@ -1633,7 +1630,7 @@ mod tests {
             provision_forseti_org(&pool, u.user_id, "https://idp", "org-fors", "fors", "Fors")
                 .await
                 .unwrap();
-        let err = create_invite(&pool, forseti_id, Role::Member, None, u.user_id, 3600)
+        let err = create_invite(&pool, forseti_id, Role::Member, None, Some(u.user_id), 3600)
             .await
             .unwrap_err();
         assert!(
@@ -1649,9 +1646,16 @@ mod tests {
             .await
             .unwrap();
         let personal_id = ensure_personal_org(&pool, u.user_id).await.unwrap();
-        let err = create_invite(&pool, personal_id, Role::Member, None, u.user_id, 3600)
-            .await
-            .unwrap_err();
+        let err = create_invite(
+            &pool,
+            personal_id,
+            Role::Member,
+            None,
+            Some(u.user_id),
+            3600,
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("personal"),
             "expected personal-org rejection, got: {err}"
@@ -1667,7 +1671,7 @@ mod tests {
             .await
             .unwrap();
         let org_id = insert_native_org(&pool, "native-sat").await;
-        create_invite(&pool, org_id, Role::Member, None, u.user_id, i64::MAX)
+        create_invite(&pool, org_id, Role::Member, None, Some(u.user_id), i64::MAX)
             .await
             .unwrap();
 
@@ -1692,7 +1696,7 @@ mod tests {
             .await
             .unwrap();
 
-        let token = create_invite(&pool, org_id, Role::Member, None, owner.user_id, 3600)
+        let token = create_invite(&pool, org_id, Role::Member, None, Some(owner.user_id), 3600)
             .await
             .unwrap();
 
@@ -1717,9 +1721,16 @@ mod tests {
         .await
         .unwrap();
         let org_id = insert_native_org(pool, slug).await;
-        let token = create_invite(pool, org_id, Role::Member, Some(email), owner.user_id, 3600)
-            .await
-            .unwrap();
+        let token = create_invite(
+            pool,
+            org_id,
+            Role::Member,
+            Some(email),
+            Some(owner.user_id),
+            3600,
+        )
+        .await
+        .unwrap();
         (org_id, token)
     }
 
@@ -1794,7 +1805,7 @@ mod tests {
             .unwrap();
         let org_id = insert_native_org(&pool, "native-exp").await;
 
-        let token = create_invite(&pool, org_id, Role::Member, None, u.user_id, -3600)
+        let token = create_invite(&pool, org_id, Role::Member, None, Some(u.user_id), -3600)
             .await
             .unwrap();
 
@@ -1822,7 +1833,7 @@ mod tests {
             .unwrap();
         let org_id = insert_native_org(&pool, "native-aa").await;
 
-        let token = create_invite(&pool, org_id, Role::Member, None, owner.user_id, 3600)
+        let token = create_invite(&pool, org_id, Role::Member, None, Some(owner.user_id), 3600)
             .await
             .unwrap();
 
@@ -1865,7 +1876,7 @@ mod tests {
                 .await
                 .unwrap();
         let org_id = insert_native_org(&pool, "native-stale").await;
-        let token = create_invite(&pool, org_id, Role::Member, None, owner.user_id, 3600)
+        let token = create_invite(&pool, org_id, Role::Member, None, Some(owner.user_id), 3600)
             .await
             .unwrap();
         let invite_id: i64 =
@@ -1902,7 +1913,7 @@ mod tests {
                 .await
                 .unwrap();
         let org_id = insert_native_org(&pool, "native-race").await;
-        let token = create_invite(&pool, org_id, Role::Member, None, owner.user_id, 3600)
+        let token = create_invite(&pool, org_id, Role::Member, None, Some(owner.user_id), 3600)
             .await
             .unwrap();
         let mut users = Vec::new();
@@ -1948,9 +1959,16 @@ mod tests {
                 .unwrap();
 
         let native_id = insert_native_org(&pool, "native-iso").await;
-        let token = create_invite(&pool, native_id, Role::Member, None, owner.user_id, 3600)
-            .await
-            .unwrap();
+        let token = create_invite(
+            &pool,
+            native_id,
+            Role::Member,
+            None,
+            Some(owner.user_id),
+            3600,
+        )
+        .await
+        .unwrap();
         accept_invite(&pool, &token, invitee.user_id, None)
             .await
             .unwrap();
@@ -1982,7 +2000,7 @@ mod tests {
         let org_b = insert_native_org(&pool, "rev-org-b").await;
 
         // Create a pending invite and accept it
-        let accepted_tok = create_invite(&pool, org_a, Role::Member, None, u.user_id, 3600)
+        let accepted_tok = create_invite(&pool, org_a, Role::Member, None, Some(u.user_id), 3600)
             .await
             .unwrap();
         let accepted_id: i64 = sqlx::query(sql!(
@@ -1998,7 +2016,7 @@ mod tests {
             .unwrap();
 
         // Create a second pending invite
-        let _pending_tok = create_invite(&pool, org_a, Role::Owner, None, u.user_id, 3600)
+        let _pending_tok = create_invite(&pool, org_a, Role::Owner, None, Some(u.user_id), 3600)
             .await
             .unwrap();
         let pending_id: i64 = sqlx::query(sql!(
@@ -2165,6 +2183,86 @@ mod tests {
         );
     }
 
+    async fn org_with_owners<const N: usize>(pool: &DbPool, slug: &str) -> (i64, [i64; N]) {
+        let org_id = insert_native_org(pool, slug).await;
+        let mut owners = [0; N];
+        for (i, owner) in owners.iter_mut().enumerate() {
+            let sub = format!("{slug}-{i}");
+            *owner = crate::queries::users::upsert_from_oidc(pool, "iss", &sub, None, None)
+                .await
+                .unwrap()
+                .user_id;
+            add_member(pool, *owner, org_id, Role::Owner).await.unwrap();
+        }
+        (org_id, owners)
+    }
+
+    async fn owner_invite(pool: &DbPool, org_id: i64, created_by: Option<i64>) -> String {
+        create_invite(pool, org_id, Role::Owner, None, created_by, 3600)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn removed_owner_cannot_use_an_own_invite() {
+        let pool = crate::db::open_test_pool().await;
+        let (org_id, [removed, other]) = org_with_owners(&pool, "inv-removed").await;
+        let own = owner_invite(&pool, org_id, Some(removed)).await;
+        let others = owner_invite(&pool, org_id, Some(other)).await;
+
+        let affected = remove_member_guarded(&pool, removed, org_id).await.unwrap();
+        assert_eq!(affected, 1);
+
+        let err = accept_invite(&pool, &own, removed, None).await.unwrap_err();
+        assert!(matches!(err, AcceptInviteError::NotFound), "{err}");
+        assert_eq!(member_role(&pool, removed, org_id).await.unwrap(), None);
+        assert!(get_invite_preview(&pool, &others).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn demotion_deletes_pending_invites() {
+        let pool = crate::db::open_test_pool().await;
+        let (org_id, [demoted, other]) = org_with_owners(&pool, "inv-demoted").await;
+        let (elsewhere, []) = org_with_owners(&pool, "inv-elsewhere").await;
+        let joiner = crate::queries::users::upsert_from_oidc(&pool, "iss", "joiner", None, None)
+            .await
+            .unwrap()
+            .user_id;
+        let pending = owner_invite(&pool, org_id, Some(demoted)).await;
+        let accepted = owner_invite(&pool, org_id, Some(demoted)).await;
+        accept_invite(&pool, &accepted, joiner, None).await.unwrap();
+        let kept = [
+            accepted,
+            owner_invite(&pool, org_id, Some(other)).await,
+            owner_invite(&pool, org_id, None).await,
+            owner_invite(&pool, elsewhere, Some(demoted)).await,
+        ];
+
+        let affected = set_member_role_guarded(&pool, demoted, org_id, Role::Member)
+            .await
+            .unwrap();
+        assert_eq!(affected, 1);
+
+        assert!(get_invite_preview(&pool, &pending).await.unwrap().is_none());
+        for token in &kept {
+            assert!(get_invite_preview(&pool, token).await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_removal_keeps_the_invites() {
+        let pool = crate::db::open_test_pool().await;
+        let (org_id, [sole]) = org_with_owners(&pool, "inv-refused").await;
+        let token = owner_invite(&pool, org_id, Some(sole)).await;
+
+        let removed = remove_member_guarded(&pool, sole, org_id).await.unwrap();
+        let demoted = set_member_role_guarded(&pool, sole, org_id, Role::Member)
+            .await
+            .unwrap();
+        assert_eq!((removed, demoted), (0, 0));
+        assert!(get_invite_preview(&pool, &token).await.unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn list_org_invites_returns_correct_rows() {
         let pool = crate::db::open_test_pool().await;
@@ -2178,14 +2276,28 @@ mod tests {
         let org_a = insert_native_org(&pool, "loi-org-a").await;
         let org_b = insert_native_org(&pool, "loi-org-b").await;
 
-        let tok1 = create_invite(&pool, org_a, Role::Owner, Some("a@x.com"), u.user_id, 3600)
-            .await
-            .unwrap();
-        let _tok2 = create_invite(&pool, org_a, Role::Member, Some("b@x.com"), u.user_id, 3600)
-            .await
-            .unwrap();
+        let tok1 = create_invite(
+            &pool,
+            org_a,
+            Role::Owner,
+            Some("a@x.com"),
+            Some(u.user_id),
+            3600,
+        )
+        .await
+        .unwrap();
+        let _tok2 = create_invite(
+            &pool,
+            org_a,
+            Role::Member,
+            Some("b@x.com"),
+            Some(u.user_id),
+            3600,
+        )
+        .await
+        .unwrap();
         // create an invite for org_b that must not appear in org_a results
-        let _tok3 = create_invite(&pool, org_b, Role::Member, None, u.user_id, 3600)
+        let _tok3 = create_invite(&pool, org_b, Role::Member, None, Some(u.user_id), 3600)
             .await
             .unwrap();
 

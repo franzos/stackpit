@@ -2,10 +2,12 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use metrics_exporter_prometheus::PrometheusHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Resolved;
 use crate::db::DbPool;
+use crate::filter::FilterEngine;
 use crate::util::stats::DiscardStats;
 
 /// Log panics; do not restart (visibility over silent retry).
@@ -138,6 +140,36 @@ pub fn spawn_wal_checkpoint_task(pool: DbPool, cancel: CancellationToken) {
             {
                 tracing::warn!("WAL checkpoint error: {e}");
             }
+        }
+    });
+}
+
+/// Drains recorded histogram samples, which otherwise accumulate until a scrape.
+pub fn spawn_metrics_upkeep(handle: PrometheusHandle, cancel: CancellationToken) {
+    supervise("metrics_upkeep", async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+            handle.run_upkeep();
+        }
+    });
+}
+
+pub fn spawn_filter_reload(
+    pool: DbPool,
+    engine: Arc<FilterEngine>,
+    every: Duration,
+    cancel: CancellationToken,
+) {
+    supervise("filter_reload", async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(every) => {}
+            }
+            crate::filter::admin::reload(&pool, &engine).await;
         }
     });
 }
@@ -359,6 +391,41 @@ mod tests {
             .unwrap()
             .unwrap()
             .last_sent
+    }
+
+    #[tokio::test]
+    async fn filter_reload_picks_up_a_fingerprint_discarded_in_the_database() {
+        let pool = open_test_db().await;
+        let engine = std::sync::Arc::new(crate::filter::FilterEngine::new(
+            crate::filter::FilterData::default(),
+            0,
+            vec![],
+            vec![],
+        ));
+        let mut event = crate::ingest::models::StorableEvent::test_default("e1");
+        event.project_id = 1;
+        event.fingerprint = Some("fp-a".to_string());
+        assert!(!engine.check(&event).is_drop());
+
+        let cancel = CancellationToken::new();
+        super::spawn_filter_reload(
+            pool.clone(),
+            engine.clone(),
+            std::time::Duration::from_millis(10),
+            cancel.child_token(),
+        );
+        crate::queries::filters::discard_fingerprint(&pool, "fp-a", 1)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !engine.check(&event).is_drop() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the engine must drop the discarded fingerprint");
+        cancel.cancel();
     }
 
     #[tokio::test]

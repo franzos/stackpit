@@ -343,6 +343,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_rule_with_oversized_fingerprint_is_400() {
+        let pool = crate::db::open_test_pool().await;
+        let (state, _chans) = AppState::for_test(pool);
+        let body = CreateAlertRuleBody {
+            fingerprint: Some("f".repeat(201)),
+            ..rule_body()
+        };
+        let resp = create_rule(owner(), State(state), Json(body))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn superuser_rule_for_a_foreign_project_is_refused() {
         let pool = crate::db::open_test_pool().await;
         crate::queries::test_helpers::insert_foreign_project(&pool, 42).await;

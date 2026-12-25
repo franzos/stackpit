@@ -15,7 +15,7 @@ pub(super) struct ThresholdCandidate {
     pub(super) environments: Vec<String>,
 }
 
-/// Check threshold alert rules for existing issues -- batched.
+/// Check threshold alert rules for the issues a flush touched, except ignored ones -- batched.
 ///
 /// Instead of per-candidate × per-rule queries (N+1), this:
 /// 1. Fetches all threshold rules once (small, human-managed table)

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Result;
 use sqlx::Row;
 
@@ -13,6 +15,11 @@ use crate::db::DbPool;
 const NOW_SQL: &str = "SELECT unixepoch()";
 #[cfg(not(feature = "sqlite"))]
 const NOW_SQL: &str = "SELECT EXTRACT(EPOCH FROM NOW())::BIGINT";
+
+/// The database's current time, to pass as `started` to the deletes below.
+pub async fn delete_cutoff(pool: &DbPool) -> Result<i64> {
+    Ok(sqlx::query_scalar(NOW_SQL).fetch_one(pool).await?)
+}
 
 /// Limits a delete to events stored by `started`, so arriving events can't keep its loop going.
 fn push_received_by(qb: &mut sqlx::QueryBuilder<crate::db::Db>, started: i64) {
@@ -116,14 +123,16 @@ pub async fn any_event_outside_scope(
 
 /// Delete events by IDs or filter, within `project_id` and the projects of
 /// `org_ids`. `org_ids = None` is every org; an empty list deletes nothing.
+/// A filter only matches events received by `started`.
 pub async fn bulk_delete_events(
     pool: &DbPool,
     ids: Option<&[String]>,
     filter: Option<&EventFilter>,
     project_id: Option<u64>,
     org_ids: Option<&[i64]>,
+    started: i64,
 ) -> Result<u64> {
-    bulk_delete_events_chunked(pool, ids, filter, project_id, org_ids, CHUNK_LIMIT).await
+    bulk_delete_events_chunked(pool, ids, filter, project_id, org_ids, started, CHUNK_LIMIT).await
 }
 
 async fn bulk_delete_events_chunked(
@@ -132,6 +141,7 @@ async fn bulk_delete_events_chunked(
     filter: Option<&EventFilter>,
     project_id: Option<u64>,
     org_ids: Option<&[i64]>,
+    started: i64,
     chunk_limit: i64,
 ) -> Result<u64> {
     if org_ids.is_some_and(<[i64]>::is_empty) {
@@ -198,8 +208,6 @@ async fn bulk_delete_events_chunked(
             return Ok(0);
         }
 
-        let started: i64 = sqlx::query_scalar(NOW_SQL).fetch_one(pool).await?;
-
         // Collect distinct issue keys that will be affected before deleting.
         let mut sel_qb = sqlx::QueryBuilder::<crate::db::Db>::new(
             "SELECT DISTINCT project_id, fingerprint FROM events",
@@ -251,15 +259,25 @@ async fn bulk_delete_events_chunked(
 }
 
 /// Delete issues and all their events -- by fingerprints or by filter.
-/// An issue that receives events during the delete stays, with only those events.
+/// An issue that receives events after `started` stays, with only those events.
 pub async fn bulk_delete_issues(
     pool: &DbPool,
     fingerprints: Option<&[String]>,
     filter: Option<&IssueFilter>,
     project_id: u64,
     since: Option<i64>,
+    started: i64,
 ) -> Result<u64> {
-    bulk_delete_issues_chunked(pool, fingerprints, filter, project_id, since, CHUNK_LIMIT).await
+    bulk_delete_issues_chunked(
+        pool,
+        fingerprints,
+        filter,
+        project_id,
+        since,
+        started,
+        CHUNK_LIMIT,
+    )
+    .await
 }
 
 async fn bulk_delete_issues_chunked(
@@ -268,6 +286,7 @@ async fn bulk_delete_issues_chunked(
     filter: Option<&IssueFilter>,
     project_id: u64,
     since: Option<i64>,
+    started: i64,
     chunk_limit: i64,
 ) -> Result<u64> {
     let fps: Vec<String> = if let Some(fps) = fingerprints {
@@ -283,8 +302,8 @@ async fn bulk_delete_issues_chunked(
         return Ok(0);
     }
 
-    let started: i64 = sqlx::query_scalar(NOW_SQL).fetch_one(pool).await?;
-
+    // An issue first seen after `started` loses no events, so it keeps its tags and users.
+    let mut lost_events: HashSet<String> = HashSet::new();
     // Event deletion is the unbounded part (one fingerprint can own hundreds of thousands of events), so delete in row-chunks, each its own short transaction, with project_id + fingerprint scoping inside every inner SELECT.
     for chunk in fps.chunks(500) {
         loop {
@@ -302,12 +321,14 @@ async fn bulk_delete_issues_chunked(
             push_received_by(&mut qb, started);
             qb.push(" LIMIT ");
             qb.push_bind(chunk_limit);
-            qb.push(")");
+            qb.push(") RETURNING fingerprint");
 
-            let n = qb.build().execute(&mut *tx).await?.rows_affected();
+            let rows = qb.build().fetch_all(&mut *tx).await?;
             tx.commit().await?;
+            let n = rows.len();
+            lost_events.extend(rows.into_iter().map(|row| row.get::<String, _>(0)));
 
-            if n < chunk_limit as u64 {
+            if n < chunk_limit as usize {
                 break;
             }
             pause().await;
@@ -315,8 +336,13 @@ async fn bulk_delete_issues_chunked(
     }
 
     let keys: Vec<(i64, String)> = fps.into_iter().map(|fp| (project_id as i64, fp)).collect();
+    let lost_events: Vec<(i64, String)> = lost_events
+        .into_iter()
+        .map(|fp| (project_id as i64, fp))
+        .collect();
     let mut tx = pool.begin().await?;
-    for chunk in keys.chunks(500) {
+    super::retention::lock_issues(&mut tx, &keys).await?;
+    for chunk in lost_events.chunks(500) {
         forget_deleted_history(&mut tx, chunk).await?;
     }
     let deleted = super::retention::reconcile_affected_issues(&mut tx, &keys).await?;
@@ -438,6 +464,7 @@ mod tests {
             None,
             None,
             None,
+            i64::MAX,
         )
         .await
         .unwrap();
@@ -463,7 +490,7 @@ mod tests {
             project_id: Some(1),
             ..Default::default()
         };
-        let deleted = bulk_delete_events(&pool, None, Some(&filter), None, None)
+        let deleted = bulk_delete_events(&pool, None, Some(&filter), None, None, i64::MAX)
             .await
             .unwrap();
         assert_eq!(deleted, 1);
@@ -517,7 +544,7 @@ mod tests {
             project_id: Some(1),
             ..Default::default()
         };
-        let deleted = bulk_delete_events(&pool, None, Some(&events), None, None)
+        let deleted = bulk_delete_events(&pool, None, Some(&events), None, None, i64::MAX)
             .await
             .unwrap();
         assert_eq!(deleted, 1);
@@ -526,7 +553,7 @@ mod tests {
             query: Some("disk FULL".to_string()),
             ..Default::default()
         };
-        bulk_delete_issues(&pool, None, Some(&issues), 1, None)
+        bulk_delete_issues(&pool, None, Some(&issues), 1, None, i64::MAX)
             .await
             .unwrap();
         let issue_count: i64 = sqlx::query("SELECT COUNT(*) FROM issues")
@@ -567,9 +594,10 @@ mod tests {
         )
         .await;
 
-        let deleted = bulk_delete_issues(&pool, Some(&["fp1".to_string()]), None, 1, None)
-            .await
-            .unwrap();
+        let deleted =
+            bulk_delete_issues(&pool, Some(&["fp1".to_string()]), None, 1, None, i64::MAX)
+                .await
+                .unwrap();
         assert_eq!(deleted, 1);
 
         let issue_count: i64 = sqlx::query("SELECT COUNT(*) FROM issues")
@@ -684,9 +712,10 @@ mod tests {
             ..Default::default()
         };
         // chunk_limit 2 over 5 rows forces three chunks.
-        let deleted = bulk_delete_events_chunked(&pool, None, Some(&filter), None, None, 2)
-            .await
-            .unwrap();
+        let deleted =
+            bulk_delete_events_chunked(&pool, None, Some(&filter), None, None, i64::MAX, 2)
+                .await
+                .unwrap();
         assert_eq!(deleted, 5);
 
         let p1: i64 = sqlx::query("SELECT COUNT(*) FROM events WHERE project_id = 1")
@@ -761,10 +790,17 @@ mod tests {
         .await;
 
         // chunk_limit 2 over 5 events forces three chunks.
-        let deleted =
-            bulk_delete_issues_chunked(&pool, Some(&["fp1".to_string()]), None, 1, None, 2)
-                .await
-                .unwrap();
+        let deleted = bulk_delete_issues_chunked(
+            &pool,
+            Some(&["fp1".to_string()]),
+            None,
+            1,
+            None,
+            i64::MAX,
+            2,
+        )
+        .await
+        .unwrap();
         assert_eq!(deleted, 1, "one issue deleted");
 
         let p1: i64 = sqlx::query("SELECT COUNT(*) FROM events WHERE project_id = 1")
@@ -792,7 +828,7 @@ mod tests {
     #[tokio::test]
     async fn bulk_delete_empty_ids() {
         let pool = open_test_db().await;
-        let deleted = bulk_delete_events(&pool, Some(&[]), None, None, None)
+        let deleted = bulk_delete_events(&pool, Some(&[]), None, None, None, i64::MAX)
             .await
             .unwrap();
         assert_eq!(deleted, 0);
@@ -818,6 +854,7 @@ mod tests {
             None,
             None,
             Some(&[org_a]),
+            i64::MAX,
         )
         .await
         .unwrap();
@@ -848,9 +885,10 @@ mod tests {
             level: Some("error".to_string()),
             ..Default::default()
         };
-        let deleted = bulk_delete_events(&pool, None, Some(&filter), None, Some(&[org_a]))
-            .await
-            .unwrap();
+        let deleted =
+            bulk_delete_events(&pool, None, Some(&filter), None, Some(&[org_a]), i64::MAX)
+                .await
+                .unwrap();
         assert_eq!(deleted, 1, "only org_a event deleted");
 
         let count: i64 = sqlx::query("SELECT COUNT(*) FROM events WHERE event_id = 'sf-e2'")
@@ -872,7 +910,7 @@ mod tests {
         };
 
         for (ids, filter) in [(Some(&ids[..]), None), (None, Some(&filter))] {
-            let deleted = bulk_delete_events(&pool, ids, filter, None, Some(&[]))
+            let deleted = bulk_delete_events(&pool, ids, filter, None, Some(&[]), i64::MAX)
                 .await
                 .unwrap();
             assert_eq!(deleted, 0);
@@ -916,9 +954,16 @@ mod tests {
         .await;
 
         // Try to delete project 802's fingerprint while scoped to project 801.
-        let deleted = bulk_delete_issues(&pool, Some(&["sec-fp-b".to_string()]), None, 801, None)
-            .await
-            .unwrap();
+        let deleted = bulk_delete_issues(
+            &pool,
+            Some(&["sec-fp-b".to_string()]),
+            None,
+            801,
+            None,
+            i64::MAX,
+        )
+        .await
+        .unwrap();
         assert_eq!(deleted, 0, "cross-project fingerprint must not delete");
 
         let count: i64 = sqlx::query("SELECT COUNT(*) FROM issues WHERE fingerprint = 'sec-fp-b'")
@@ -985,7 +1030,7 @@ mod tests {
 
         bulk_insert_error_events(&pool, OVER_ONE_CHUNK, 100, "fp-bulk").await;
         let start = std::time::Instant::now();
-        let deleted = bulk_delete_events(&pool, None, Some(&error_events), None, None)
+        let deleted = bulk_delete_events(&pool, None, Some(&error_events), None, None, i64::MAX)
             .await
             .unwrap();
         assert_eq!(deleted as i64, OVER_ONE_CHUNK);
@@ -994,9 +1039,16 @@ mod tests {
         bulk_insert_error_events(&pool, OVER_ONE_CHUNK, 100, "fp-bulk").await;
         insert_bulk_issue(&pool, OVER_ONE_CHUNK).await;
         let start = std::time::Instant::now();
-        bulk_delete_issues(&pool, Some(&["fp-bulk".to_string()]), None, 1, None)
-            .await
-            .unwrap();
+        bulk_delete_issues(
+            &pool,
+            Some(&["fp-bulk".to_string()]),
+            None,
+            1,
+            None,
+            i64::MAX,
+        )
+        .await
+        .unwrap();
         assert_eq!(count_rows(&pool, "events").await, 0);
         assert!(start.elapsed().as_millis() >= 100, "issues");
     }
@@ -1049,13 +1101,14 @@ mod tests {
             .await
             .unwrap();
 
+            let started = delete_cutoff(&pool).await.unwrap();
             if by_issue {
-                let deleted = bulk_delete_issues(&pool, None, Some(&issues), 1, None)
+                let deleted = bulk_delete_issues(&pool, None, Some(&issues), 1, None, started)
                     .await
                     .unwrap();
                 assert_eq!(deleted, 0, "an issue that still has events stays");
             } else {
-                bulk_delete_events(&pool, None, Some(&events), None, None)
+                bulk_delete_events(&pool, None, Some(&events), None, None, started)
                     .await
                     .unwrap();
             }

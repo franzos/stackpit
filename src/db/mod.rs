@@ -144,10 +144,12 @@ pub const SQLITE_ANALYSIS_LIMIT: u32 = 100_000;
 /// it satisfies, so a lookup keyed on a correlated column loses to a wider
 /// index whose leading columns are bound to constants -- and a page that should
 /// seek once per row scans instead. A plain ANALYZE still counts every index
-/// page under the write lock, which on a cold cache blocks writers for minutes;
-/// `optimize` only re-analyses tables whose row counts drifted, or that have no
-/// statistics yet (0x10000 checks every table, as for a long-lived connection).
-/// Both statements go on one connection: the limit is per-connection state.
+/// page under the write lock, which on a cold cache blocks writers for minutes.
+/// `optimize` re-analyses every index of a table in one write transaction when
+/// its row count drifted or one index has no statistics, so indexes without
+/// statistics are analysed one at a time first (0x10000 checks every table, as
+/// for a long-lived connection).
+/// Everything runs on one connection: the limit is per-connection state.
 #[cfg(feature = "sqlite")]
 pub async fn sqlite_analyze(pool: &DbPool) -> Result<()> {
     let mut conn = pool.acquire().await?;
@@ -156,6 +158,26 @@ pub async fn sqlite_analyze(pool: &DbPool) -> Result<()> {
     )))
     .execute(&mut *conn)
     .await?;
+    // Creates sqlite_stat1 on a database that was never analysed.
+    sqlx::query("ANALYZE sqlite_schema")
+        .execute(&mut *conn)
+        .await?;
+    let missing: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_schema WHERE type = 'index'
+         AND name NOT IN (SELECT idx FROM sqlite_stat1 WHERE idx IS NOT NULL)",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for name in missing {
+        let started = std::time::Instant::now();
+        // `name` comes from sqlite_schema, not caller input.
+        sqlx::query(dyn_sql(&format!("ANALYZE \"{name}\"")))
+            .execute(&mut *conn)
+            .await?;
+        if started.elapsed() >= std::time::Duration::from_millis(100) {
+            crate::queries::retention::pause().await;
+        }
+    }
     sqlx::query("PRAGMA optimize=0x10002")
         .execute(&mut *conn)
         .await?;
@@ -328,11 +350,16 @@ mod tests {
     #[tokio::test]
     async fn sqlite_analyze_replaces_stale_per_type_estimates() {
         let pool = setup().await;
-        crate::queries::test_helpers::seed_sqlite_stat1(
-            &pool,
-            &[("events", "idx_events_project_type_time", "10 10 10 1")],
-        )
-        .await;
+        let indexes: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_index_list('events') WHERE partial = 0")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let stale: Vec<_> = indexes
+            .iter()
+            .map(|name| ("events", name.as_str(), "10 10 10 1"))
+            .collect();
+        crate::queries::test_helpers::seed_sqlite_stat1(&pool, &stale).await;
         // 3 types x 20000 rows: past optimize's drift threshold, and past a 400-row sample.
         sqlx::query(
             "WITH RECURSIVE seq(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM seq WHERE x < 59999)
@@ -355,6 +382,45 @@ mod tests {
         .unwrap();
         let per_type: u64 = stat.split(' ').nth(2).unwrap().parse().unwrap();
         assert!((2_000..=200_000).contains(&per_type), "stat1 = {stat:?}");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_analyze_of_a_new_index_leaves_the_others_alone() {
+        async fn stat(pool: &DbPool, idx: &str) -> Option<String> {
+            sqlx::query_scalar("SELECT stat FROM sqlite_stat1 WHERE idx = ?1")
+                .bind(idx)
+                .fetch_optional(pool)
+                .await
+                .unwrap()
+        }
+
+        let pool = setup().await;
+        sqlx::query(
+            "WITH RECURSIVE seq(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM seq WHERE x < 999)
+             INSERT INTO events (event_id, item_type, project_id, public_key, timestamp, received_at)
+             SELECT 'e-' || x, 'event', 1, 'testkey', x, x FROM seq",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlite_analyze(&pool).await.unwrap();
+
+        sqlx::query("UPDATE sqlite_stat1 SET stat = '1000 7' WHERE idx = 'idx_events_received'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE INDEX test_new_index ON events (level, received_at)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlite_analyze(&pool).await.unwrap();
+
+        assert!(stat(&pool, "test_new_index").await.is_some());
+        assert_eq!(
+            stat(&pool, "idx_events_received").await.as_deref(),
+            Some("1000 7")
+        );
     }
 
     /// Every table the migrations are expected to leave live after a fresh

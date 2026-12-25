@@ -323,13 +323,21 @@ pub async fn send(
     .map_err(|e| anyhow::anyhow!("failed to build email: {e}"))?;
 
     let label = provider_label(&provider_cfg);
-    provider_cfg
+    let mailer = provider_cfg
         .build()
-        .map_err(|e| anyhow::anyhow!("{label} mailer build failed: {e}"))?
-        .send(&email)
-        .await
+        .map_err(|e| anyhow::anyhow!("{label} mailer build failed: {e}"))?;
+    with_timeout(label, mailer.send(&email))
+        .await?
         .map_err(|e| anyhow::anyhow!("{label} send failed: {e}"))?;
     Ok(())
+}
+
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn with_timeout<T>(label: &str, send: impl std::future::Future<Output = T>) -> Result<T> {
+    tokio::time::timeout(SEND_TIMEOUT, send)
+        .await
+        .map_err(|_| anyhow::anyhow!("{label} send timed out after {}s", SEND_TIMEOUT.as_secs()))
 }
 
 #[cfg(test)]
@@ -374,6 +382,23 @@ mod tests {
             None,
             "neither set is still an error"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_that_never_answers_times_out() {
+        let started = tokio::time::Instant::now();
+        let sent = tokio::time::timeout(
+            SEND_TIMEOUT * 2,
+            with_timeout("postmark", std::future::pending::<()>()),
+        )
+        .await
+        .expect("the send gives up on its own");
+
+        assert_eq!(
+            sent.unwrap_err().to_string(),
+            "postmark send timed out after 60s"
+        );
+        assert_eq!(started.elapsed().as_secs(), 60);
     }
 
     #[test]

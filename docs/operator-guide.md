@@ -30,10 +30,10 @@ Config lives in `stackpit.toml` (override with `-c /path/to/config.toml`).
 [server]
 bind = "127.0.0.1:3000"          # admin UI/API listener
 ingest_bind = "0.0.0.0:3001"     # SDK ingestion listener
-external_url = ""                 # public URL of the admin/UI surface (optional; used for OIDC + cookie Secure heuristics)
-external_ingest_url = ""          # public URL of the ingest surface; falls back to external_url, then http://{ingest_bind}.
+# external_url = ""               # public URL of the admin/UI surface (optional; used for OIDC + cookie Secure heuristics)
+# external_ingest_url = ""        # public URL of the ingest surface; falls back to external_url, then http://{ingest_bind}.
                                   # Set this when ingest lives on a different host or port than admin.
-admin_token = ""                  # shared bearer token for admin auth (min 32 chars)
+# admin_token = ""                # shared bearer token for admin auth (min 32 chars)
 force_secure_cookies = false      # set true behind a TLS-terminating proxy on a non-loopback bind
 trusted_proxies = []              # reverse proxy IPs/CIDRs allowed to set X-Forwarded-For / X-Real-IP
                                   # (e.g. ["172.17.0.0/16"]); loopback proxies are always trusted
@@ -43,7 +43,7 @@ max_body_size = 10485760          # max decompressed body in bytes (default 10MB
 
 [storage]
 path = "stackpit.db"              # SQLite database path
-database_url = ""                 # full URL, e.g. "postgres://user:pass@host/stackpit?sslmode=verify-full" (overrides path)
+# database_url = ""               # full URL, e.g. "postgres://user:pass@host/stackpit?sslmode=verify-full" (overrides path)
 retention_days = 90               # delete data older than this many days (0 = keep forever); fallback for [storage.retention]
 ingest_writers = 1                # concurrent ingest writer tasks (PostgreSQL only; SQLite always uses 1)
 ingest_batch_size = 2000          # max events per ingest write transaction (see Ingestion tuning)
@@ -57,7 +57,7 @@ ingest_batch_size = 2000          # max events per ingest write transaction (see
 
 [filter]
 mode = "open"                     # "open" = auto-provision new projects on first ingest; "closed" = pre-register everything
-rate_limit = 0                    # global max events per minute (0 = unlimited; `stackpit init` writes 300)
+rate_limit = 300                  # global max events per minute (default 0 = unlimited; `stackpit init` writes 300)
 open_ingest_unlimited_acknowledged = false  # required for open mode + non-loopback ingest_bind + rate_limit = 0
 max_projects = 1000               # max auto-registered projects in open mode
 max_native_orgs_per_user = 10     # max organizations a single user can create
@@ -67,6 +67,8 @@ blocked_user_agents = []          # user-agent glob patterns to block globally
 [notifications]
 rate_limit_per_project = 0        # max notifications per project per 60s (0 = unlimited)
 rate_limit_global = 0             # max total notifications per 60s (0 = unlimited)
+queue_retention_days = 14         # days a failed delivery stays in the queue list
+queue_max_per_integration = 500   # queued deliveries kept per integration; the oldest are dropped first
 
 # Omit the whole [email] section to leave mail unconfigured. When present it
 # must name a provider. Transport + credential come from polymail's provider
@@ -101,7 +103,7 @@ Put a reverse proxy with a request-header timeout in front of the ingest listene
 - `open` — the first event for an unknown `project_id` auto-creates the project and registers the key it was sent with. After that, only registered keys are accepted; further keys must be added explicitly via the admin UI. Convenient for solo deployments and CI bring-up.
 - `closed` — every project and every key must be created up-front via the admin UI. Unknown `project_id` or unknown key → reject.
 
-Event-level filtering (message globs, IP CIDRs, rate limits, release/environment/user-agent rules, fingerprint discards) is layered on top of either mode and managed per-project in the web UI under **Filters**. Filtering runs in two tiers so cheap checks happen before expensive ones. Before the body is even parsed, the pre-filter runs rate limits (per-key, per-project, or global; the window is shared at whichever scope supplied the limit), user-agent blocks, and IP CIDR matches. Once the event is parsed, the event-level filter runs in order: fingerprint discards, built-in inbound filters (browser-extension/localhost), message globs, environment excludes, release filters, and finally custom filter rules.
+Event-level filtering (message globs, IP CIDRs, rate limits, release/environment/user-agent rules, fingerprint discards) is layered on top of either mode and managed per-project in the web UI under **Filters**. Filtering runs in two tiers so cheap checks happen before expensive ones. Before the body is even parsed, the pre-filter runs user-agent blocks, IP CIDR matches, and then rate limits (per-key, per-project, or global; the window is shared at whichever scope supplied the limit), so a blocked sender doesn't use up the budget. Once the event is parsed, the event-level filter runs in order: fingerprint discards, built-in inbound filters (browser-extension/localhost), message globs, environment excludes, release filters, and finally custom filter rules.
 
 ## PostgreSQL
 
@@ -126,13 +128,13 @@ When `database_url` is set it takes precedence over `path`. Migrations run autom
 The defaults are fine for most deployments; ingestion accepts events into a bounded in-memory queue and a writer drains it in batches, so accept latency stays low regardless of these settings. Two knobs matter when you push sustained load:
 
 - `ingest_writers` (default 1, PostgreSQL only) — number of concurrent writer tasks draining the ingest queue. On PostgreSQL, 2 comfortably handles 2-3x the single-writer rate; beyond 2 shows little gain unless the database runs on separate hardware. SQLite is single-writer by design; the setting warns and forces 1.
-- `ingest_batch_size` (default 2000, both backends) — max events committed per write transaction. The writer never waits to fill a batch: it drains whatever queued during the previous flush, capped here, so there's no latency cost when idle. Under load, larger batches amortize commit and checkpoint cost; raising it to 10000 lifted the SQLite knee by roughly 45% in our benchmarks, and 20000 by about 55%. Past 20000 there's nothing left to win - 50000 measured identically and doubled the WAL. The trade-offs: a write transaction that fails twice drops up to this many events (with accounting, never silently), and each transaction holds the write lock longer.
+- `ingest_batch_size` (default 2000, both backends) — max events committed per write transaction. The writer never waits to fill a batch: it drains whatever queued during the previous flush, capped here, so there's no latency cost when idle. Under load, larger batches amortize commit and checkpoint cost; raising it to 10000 lifted the SQLite knee by roughly 45% in our benchmarks, and 20000 by about 55%. Past 20000 there's nothing left to win - 50000 measured identically and doubled the WAL. The trade-offs: a write transaction that still fails after 12 attempts drops up to this many events (with accounting, never silently), and each transaction holds the write lock longer.
 
 Do take the numbers with a grain of salt: they're from a single machine and one payload shape (see the README benchmark section). If you tune these, watch the server logs under your own traffic before settling. Sustained overload shows up as HTTP 503 responses to SDKs and "writer channel at N% capacity" warnings; actual data loss (only after repeated write failures) is logged as "dropping N events".
 
 ### SQLite: admin writes share the ingest writer
 
-On SQLite, admin and web UI writes intentionally go through the same single write connection as the ingest writer, since SQLite only allows one writer at a time. A long-running admin write (org reconciliation, say) therefore holds that connection and delays ingest flushes behind it. The writer tolerates a stall only so far: each flush attempt waits up to 5 seconds for the connection, and a failed batch gets four attempts in total, so a bulk write that blocks ingest for roughly 20 seconds causes events to be dropped (with accounting, logged as "dropping N events after repeated flush failures"). Deletes of events, issues, projects and organizations keep each hold short: they remove 500 rows per transaction and pause 100 ms in between so ingest gets its turn. They run one at a time, and a delete you started finishes even if you close the browser tab. A large one still adds load for as long as it runs, so if your ingest rate matters, schedule it off-peak. PostgreSQL deployments are unaffected: admin writes use a separate connection there.
+On SQLite, admin and web UI writes intentionally go through the same single write connection as the ingest writer, since SQLite only allows one writer at a time. A long-running admin write (org reconciliation, say) therefore holds that connection and delays ingest flushes behind it. The writer tolerates a stall only so far: each flush attempt waits up to 5 seconds for the connection, and a failed batch gets 12 attempts in total with 12.5 seconds of pauses in between, so a bulk write that blocks ingest for roughly 70 seconds causes events to be dropped (with accounting, logged as "dropping N events after repeated flush failures"). Deletes of events, issues, projects and organizations keep each hold short: they remove 500 rows per transaction and pause 100 ms in between so ingest gets its turn. They run one at a time, and a delete you started finishes even if you close the browser tab. A large one still adds load for as long as it runs, so if your ingest rate matters, schedule it off-peak. PostgreSQL deployments are unaffected: admin writes use a separate connection there.
 
 ## Retention
 
@@ -157,10 +159,10 @@ Each key is a number of days, and `0` keeps that category forever. An unset key 
 | `errors` | `events` with item type `event` or `user_report`, with their attachments. Source maps follow this value. |
 | `traces` | `events` with item type `transaction`, `profile` or `profile_chunk`; all `spans` |
 | `logs` | `logs` |
-| `metrics` | `metrics`; `transaction_metrics` (hourly rollups, by last seen); `client_report_outcomes` (hourly dropped-event totals, whole hours only) |
+| `metrics` | `metrics`; `transaction_metrics` (hourly rollups) and `client_report_outcomes` (hourly dropped-event totals), whole hours only |
 | `releases` | auto-created `releases` rows past the cutoff (by last event, else creation) that no remaining event or session aggregate references |
 
-`retention_days` still covers everything outside these categories: the remaining event item types (sessions, replays with their metadata, check-ins, client reports, standalone attachments), `discard_stats`, and `session_aggregates` (whole days only). The server-wide deletes go by `received_at`, the time Stackpit received the row, not the timestamp the SDK reported.
+`retention_days` still covers everything outside these categories: the remaining event item types (sessions, replays with their metadata, check-ins, client reports, standalone attachments), `discard_stats`, and `session_aggregates` (whole days only). The server-wide deletes go by `received_at`, the time Stackpit received the row, not the timestamp the SDK reported. One exception: on SQLite, when the event categories have different windows, a transaction or profile goes once both its `timestamp` and its `received_at` are past the `traces` cutoff.
 
 Releases with deploy metadata (a commit SHA or a release date, as set by sync or the API) are never pruned. An auto-created release that gets pruned comes back if a new event references it.
 
@@ -175,7 +177,7 @@ An override deletes a row only when both its `timestamp` and its `received_at` a
 ### Things to know
 
 - Upgrading starts pruning `session_aggregates` and unreferenced auto-created `releases` past `retention_days`. Nothing else gets deleted earlier than before.
-- When the categories differ, each typed `events` delete walks the `received_at` index from the oldest row and steps over rows of other categories that are still inside their own window. That's cheap with `errors` at or above `traces`, since old error rows are few. With traces outliving errors, the errors delete steps over every old transaction, and startup logs a warning.
+- When the categories differ, each typed `events` delete walks the `received_at` index from the oldest row and steps over rows of other categories that are still inside their own window (on SQLite the traces delete doesn't: it reads an index sorted by type and time). That's cheap with `errors` at or above `traces`, since old error rows are few. With traces outliving errors, the errors delete steps over every old transaction, and startup logs a warning.
 - The trace page shows a notice instead of an empty waterfall when a trace has error events but no spans or transactions. It reads "trace data expired" when traces retention is finite and the oldest error listed on the page is older than the traces cutoff, otherwise "no trace data stored" (which also covers traces the SDK never sampled). The page lists the newest 50 errors, so the oldest of those decides. The check uses the server value, so a project with a shorter traces override can see "no trace data stored" for a trace that did expire.
 
 ## Authentication
@@ -302,7 +304,7 @@ Behind a reverse proxy, **both** `/mcp` and `/.well-known/oauth-protected-resour
 | `stackpit:projects:write` | Resolve/ignore issues, rename projects, file tracker issues |
 | `stackpit:admin` | Create and archive projects |
 
-Only the two read scopes are advertised in the protected-resource metadata, deliberately: a client that sees no `scope` in the challenge asks for everything advertised, so publishing `stackpit:admin` there would make every first connect an admin prompt. Write and admin scopes are granted later — call a tool you don't have the scope for and stackpit answers `403` with a `WWW-Authenticate` header naming it, which a client that supports incremental consent uses to ask for exactly that scope.
+The first three are advertised in the protected-resource metadata; `stackpit:admin` is left out, deliberately: a client that sees no `scope` in the challenge asks for everything advertised, so publishing it there would make every first connect an admin prompt. The admin scope is granted later: call a tool you don't have the scope for and stackpit answers `403` with a `WWW-Authenticate` header naming it, which a client that supports incremental consent uses to ask for exactly that scope.
 
 ### What an authorized client can see
 
@@ -324,7 +326,7 @@ The client discovers the authorization server, registers itself, and sends you t
 
 With OIDC on, every logged-in user belongs to at least one organization, and data is scoped per org: you see the projects, issues, events, and settings for your active org, and nothing from other orgs. This replaces the old "everyone sees everything" behaviour, so a multi-user stackpit is now genuinely multi-tenant. Ingestion is unaffected: SDKs authenticate with a project key, and the project's org is what ties the incoming data to a tenant.
 
-**Personal orgs, native orgs, and invites.** On first login you get your own personal organization and you're its owner. Beyond that, any logged-in user can create additional organizations from the **Organizations** page in the sidebar, up to a configurable per-user limit (`max_native_orgs_per_user`, default 10); you become the owner of whatever you create. To collaborate, an owner generates an invite link (with a role and an expiry) and whoever opens it while logged in joins that org. Invites cover personal and stackpit-native orgs. Orgs that come from your IdP (below) get their membership from claims instead, so they don't use invite links.
+**Personal orgs, native orgs, and invites.** On first login you get your own personal organization and you're its owner. Beyond that, any logged-in user can create additional organizations from the **Organizations** page in the sidebar, up to a configurable per-user limit (`max_native_orgs_per_user`, default 10); you become the owner of whatever you create. To collaborate, an owner generates an invite link (with a role and an expiry) and whoever opens it while logged in joins that org. Only stackpit-native orgs take invites. A personal org stays yours alone, and orgs that come from your IdP (below) get their membership from claims. Removing or demoting a member deletes the pending invites they created in that org.
 
 **Roles.** Within an org you're either an `owner` or a `member`:
 
@@ -347,15 +349,15 @@ On each login stackpit reads the full `orgs` claim (the user's memberships, each
 
 - The IdP's **default org** maps to your personal stackpit org. Nobody ever joins the default org itself.
 - For a **non-default org**, an owner is prompted to create the matching stackpit org the first time they log in. Once it exists, other members of that same IdP org join it automatically on their next login, with the role the claim gives them. Members can't create the org; they wait for an owner.
-- The IdP is authoritative: removals and demotions propagate on the next login. Each mapped org has a per-org "sync roles" toggle if you'd rather freeze roles locally after the initial join.
+- The IdP is authoritative: removals and demotions propagate on the next login.
 
-A few safety rules keep this from misfiring. An absent or empty `orgs` claim never removes anything, so a scope misconfiguration can't evict everyone. A truncated membership list disables removals for that login. The last owner of an org is never demoted or removed by sync. And because the claim is snapshotted at consent time, stackpit forces a full re-login past `session_max_ttl_secs` (default 30 days) so a demotion can't linger indefinitely behind a long-lived refresh token. Until that next login the org snapshot can be up to 30 days stale; lower the limit if demotions must propagate faster, or end the session from the IdP with back-channel logout.
+A few safety rules keep this from misfiring. An absent `orgs` claim never removes anything, so a scope misconfiguration can't evict everyone; a claim that is present but empty means the user has no orgs, and does remove their mapped memberships. A truncated membership list disables removals for that login. The last owner of an org is never demoted or removed by sync. And because the claim is snapshotted at consent time, stackpit forces a full re-login past `session_max_ttl_secs` (default 30 days) so a demotion can't linger indefinitely behind a long-lived refresh token. Until that next login the org snapshot can be up to 30 days stale; lower the limit if demotions must propagate faster, or end the session from the IdP with back-channel logout.
 
 **Do not pin a Forseti org (`organization_id`) on a multi-tenant deployment.** Forseti supports a per-app `organization_id` authorize parameter that scopes a login to one org and prompts non-members to join it, and stackpit exposes it as an optional `organization_id` under `[auth.oauth]`. Leave it unset for a normal multi-user, multi-org stackpit: the reconcile above already reads your full `orgs` claim, and stackpit picks the active org itself through the in-app switcher, so pinning a single org does nothing for stackpit's routing. Worse, it makes every user who is not already a member of that one org see a one-time "Join `<Org>`?" page from Forseti on each fresh login (and, if they accept, moves them out of their Forseti Default org). Only set `organization_id` for a **single-tenant** stackpit, one instance dedicated to a single Forseti org, where you actually want every new sign-in funneled into that org. For any deployment where users belong to more than one org, omit it and let the `orgs` claim flow through in full.
 
 ## Secret encryption
 
-When OAuth is enabled, stackpit **requires** a 32-byte hex master key — OIDC tokens are stored encrypted at rest in `oidc_grants` and startup will refuse without it. The same key encrypts integration credentials (Slack tokens, webhook URLs). Without it and without OAuth, integration secrets fall back to plaintext storage and stackpit warns on startup.
+When OAuth is enabled, stackpit **requires** a 32-byte hex master key — OIDC tokens are stored encrypted at rest in `oidc_grants` and startup will refuse without it. The same key encrypts integration secrets (webhook signing secrets, tracker and email tokens). Without it, saving an integration with a secret is refused. An integration's URL is stored in clear, so a Slack incoming-webhook URL is readable in the database. A secret that no longer decrypts (a changed or lost key) stops that integration: its deliveries wait in the queue with that error for up to 24 hours, and go out if the right key is back by then.
 
 Supply the key one of two ways:
 
@@ -411,7 +413,7 @@ For a single shared mailer, set `[email] lock = true`: the provider and sender c
 
 **Recipients on the instance credential.** An integration that sends on the instance credential (no token of its own, SMTP, or `lock = true`) may only mail the verified address of a member of the organization, or an address on the domain of the instance `from_address`. If that is a public mail domain such as `gmail.com`, everyone on it is admitted. An integration with its own token may mail anyone, and superusers are exempt. A recipient is a bare address without a display name.
 
-The check runs when a recipient is set or changed. An address that is already stored isn't checked again, so it keeps receiving mail after the member leaves, after `lock` is set, or when the integration's token can no longer be decrypted (a changed `STACKPIT_MASTER_KEY`) and the instance credential takes over.
+The check runs when a recipient is set or changed. An address that is already stored isn't checked again, so it keeps receiving mail after the member leaves or after `lock` is set. An integration whose own token can no longer be decrypted (a changed `STACKPIT_MASTER_KEY`) sends nothing; it doesn't fall back to the instance credential.
 
 **SMTP against a local sink.** For local testing (mailcrab, MailHog, MailSlurper), point SMTP at the sink's plaintext port with TLS off:
 
@@ -435,7 +437,7 @@ tls = "none"
 
 **Digest emails** summarize activity over a configurable interval — new issues, active issue counts, and total events per project. Digest schedules can be per-project or global.
 
-Each project integration can filter notifications by trigger type, minimum severity level, and environment. Rate limiting (configurable in `[notifications]`) prevents notification storms.
+Each project integration can filter notifications by trigger type, minimum severity level, and environment. A digest covers all environments, so the environment filter doesn't apply to it. Rate limiting (configurable in `[notifications]`) prevents notification storms.
 
 Alert rules and digest schedules are managed via the web UI under **Alerts**, or through the JSON API (`/api/v1/alerts/rules`, `/api/v1/digests`).
 
@@ -486,7 +488,11 @@ stackpit sync \
 | `--projects` | all | Comma-separated project slugs to sync |
 | `--max-pages` | unlimited | Limit pages fetched per project |
 
-Sync is resumable — it tracks watermarks and cursors, so you can re-run it to pick up new events without starting over.
+Sync is resumable — it tracks watermarks and cursors, so you can re-run it to pick up new events without starting over. It has three limits:
+
+- The target is the stackpit org whose slug matches `--org`, created if there is none; if you rename that slug, the next sync creates a new org. A user's personal org that has this slug is refused; rename its slug first.
+- A project whose id belongs to one you created in stackpit is skipped with a message, because both number their projects from small ids.
+- Attachments cover at most the newest 1,000 events per project that have none stored yet.
 
 ## CLI tools
 
@@ -497,7 +503,7 @@ stackpit events                 # list recent events
 stackpit events -p 1 -l 50      # filter by project, set limit
 stackpit event <event-id>       # show full event JSON
 stackpit tail                   # stream new events in real-time
-stackpit backfill-issues        # regenerate fingerprints & issue grouping
+stackpit backfill-issues        # add missing fingerprints and issues for older events
 stackpit migrate                # apply pending migrations, including the ones startup refuses to run
 ```
 

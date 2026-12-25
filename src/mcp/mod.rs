@@ -259,10 +259,10 @@ pub struct ResourceMetadata {
 }
 
 impl ResourceMetadata {
-    /// `scopes_supported` is deliberately the read set only. A client that sees
-    /// no `scope` in the challenge asks for everything advertised here, so
-    /// listing the write and admin scopes would make every first connect prompt
-    /// for admin; those arrive through 403 step-up instead.
+    /// `scopes_supported` deliberately leaves out the admin scope. A client that
+    /// sees no `scope` in the challenge asks for everything advertised here, so
+    /// listing it would make every first connect prompt for admin; it arrives
+    /// through 403 step-up instead.
     pub fn new(audience: &str, authorization_server: &str) -> Self {
         let body = json!({
             "resource": audience,

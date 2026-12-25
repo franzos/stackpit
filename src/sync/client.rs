@@ -44,8 +44,6 @@ pub struct EventPage {
 pub struct SentryIssue {
     pub id: String,
     pub status: String,
-    #[serde(rename = "shortId")]
-    pub short_id: String,
     pub title: String,
     pub level: Option<String>,
     #[serde(rename = "firstSeen")]

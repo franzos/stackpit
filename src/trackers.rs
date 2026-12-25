@@ -12,7 +12,7 @@ use crate::commercial::LicenseHandle;
 use crate::db::DbPool;
 use crate::domain::IntegrationKind;
 use crate::queries;
-use crate::util::crypto::SecretEncryptor;
+use crate::util::crypto::{decrypt_secret, SecretEncryptor};
 use crate::util::ssrf::{build_pinned_client, check_ssrf};
 
 pub struct LinkRequest<'a> {
@@ -216,11 +216,12 @@ pub async fn link_issue(
         return Err(LinkError::IssueNotFound);
     }
 
-    let token = match (&integration.secret, integration.encrypted, encryptor) {
-        (Some(s), true, Some(enc)) => enc.decrypt(s),
-        (Some(s), false, _) => Some(s.clone()),
-        _ => None,
-    };
+    let token = decrypt_secret(
+        integration.secret.as_deref(),
+        integration.encrypted,
+        encryptor,
+    )
+    .map_err(|e| LinkError::Misconfigured(e.into()))?;
     let Some(token) = token else {
         return Err(LinkError::Misconfigured(
             "no usable credential is stored for it".to_string(),
@@ -608,7 +609,10 @@ mod tests {
         let err = link_issue(&pool, &pool, None, &licensed(), &request(1, "fp-enc", id))
             .await
             .expect_err("no encryptor to decrypt with");
-        assert!(matches!(err, LinkError::Misconfigured(_)), "{err:?}");
+        assert!(
+            matches!(&err, LinkError::Misconfigured(e) if e.contains("can't be decrypted")),
+            "{err:?}"
+        );
     }
 
     // Missing owner/repo has to be named as configuration, not reported as a

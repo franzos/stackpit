@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.4.29] - 2026-12-25
+
+### Upgrade notes
+- Docker with a volume on `/app`: this is the first image that runs its own binary, older ones kept the first version pulled
+- A database older than migration 034 needs `stackpit migrate` before the server starts
+- In Docker, run `stackpit`, not `./stackpit`
+
+### Security
+- Removing or demoting a member deletes their pending invites
+- Deliveries stop when an integration's secret can't be decrypted
+- Names, slugs, versions and alert fingerprints are limited to 200 characters
+- An issue keeps at most 10,000 tag rows
+- `stackpit sync` refuses personal orgs and skips manually created projects
+- Slack messages no longer ping `@here` from an event title
+- `stackpit tail` and `events` print no control characters
+
+### Added
+- `sentry-cli releases set-commits` stores the commit
+- The admin token can invite into an org and rename it
+- The localhost filter matches the request URL and user IP
+
+### Changed
+- Blocked IPs and user agents no longer use up the rate limit
+- `--ingest-only` nodes reload filters every 60 seconds; digests and retries need one full node
+- Sessions count as errored once per session id
+- Clocks more than 60 seconds ahead are corrected
+- Level `log` is `info`, `critical` is `fatal`
+- Digests ignore an integration's environment filter
+- Threshold rules also fire for new and reopened issues
+- The project list counts issues in the selected period
+- Large span and navigation counts stop at 10,000
+
+### Fixed
+- Attachments with a non-ASCII name download again
+- PostgreSQL: the monitors page, "discarded, last 7 days", a retention deadlock
+- Replay rows in the event list open the replay page
+- A filter delete keeps events that arrive after the click
+- Disabled email sends and queues nothing
+- A hanging mail provider no longer blocks other deliveries
+- Forgejo integrations work with the plain base URL
+- MCP signing keys are cached for 24 hours without `[auth.mcp]`
+- Startup `ANALYZE` no longer blocks ingest
+- HTTP latency samples no longer pile up without a `/metrics` scrape
+- Read-only commands no longer create an empty database
+- Faster trace purge, issue chart and spans page
+
 ## [0.4.28] - 2026-12-23
 
 ### Security

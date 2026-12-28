@@ -1,4 +1,4 @@
-//! Browser OAuth flow: `/web/auth/{login,callback,logout,backchannel-logout}`.
+//! Browser OAuth flow: `/web/auth/{login,callback,logout,backchannel-logout,account-deletion}`.
 //!
 //! The web surface is a confidential OAuth2 client (BFF pattern). The
 //! browser holds only an opaque `sp_grant` handle; the access + refresh
@@ -9,11 +9,15 @@
 //! short-lived encrypted cookie (`sp_login`) -- no tower-sessions row.
 
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use oidc_relying_party::auth_response::{check_authorization_response_iss, AuthorizationErrorCode};
+use oidc_relying_party::security_event::{
+    Rejection, SecurityEvent, SecurityEventError, SecurityEventErrorCode,
+};
 use serde::Deserialize;
 
+use crate::oidc::account_deletion::purge_account;
 use crate::oidc::cookies::{
     append_set_cookie, build_grant_cookie, build_login_cookie, clear_login_cookie,
     login_cookie_name,
@@ -351,6 +355,77 @@ pub async fn backchannel_logout(
             axum::http::StatusCode::BAD_REQUEST.into_response()
         }
     }
+}
+
+/// A notice is one compact JWT of about a kilobyte.
+pub const ACCOUNT_DELETION_BODY_LIMIT: usize = 16 * 1024;
+
+/// `POST /web/auth/account-deletion`: a signed notice from Forseti, pushed per RFC 8935.
+pub async fn account_deletion(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(oidc) = state.oidc.client() else {
+        // Discovery is pending: 503 makes Forseti send the notice again.
+        return if state.config.auth.oauth.is_enabled() {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        } else {
+            StatusCode::BAD_REQUEST.into_response()
+        };
+    };
+
+    if !is_security_event(&headers) {
+        return reject_notice(&Rejection {
+            err: SecurityEventErrorCode::InvalidRequest,
+            description: "the content type is not application/secevent+jwt",
+        });
+    }
+
+    let notice = std::str::from_utf8(&body).unwrap_or_default();
+    let sub = match oidc.deletion_notices().verify(notice).await {
+        Ok(SecurityEvent::AccountPurged { sub, .. }) => sub,
+        Ok(_) => return StatusCode::ACCEPTED.into_response(),
+        Err(SecurityEventError::Rejected(rejection)) => return reject_notice(&rejection),
+        Err(e @ SecurityEventError::Unavailable(_)) => {
+            tracing::warn!(error = %e, "account-deletion notice not verified");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+
+    let ttl = logout::revocation_ttl_secs(
+        state.config.auth.oauth.access_token_max_ttl_secs,
+        state.config.auth.oauth.refresh_token_max_ttl_secs,
+    );
+    match purge_account(&state.auth_pool, oidc.issuer(), &sub, ttl).await {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(e) => {
+            tracing::error!("account deletion for sub '{sub}' failed: {e:#}");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+fn is_security_event(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/secevent+jwt"))
+}
+
+fn reject_notice(rejection: &Rejection) -> Response {
+    tracing::warn!(
+        err = rejection.err.name(),
+        description = rejection.description,
+        "account-deletion notice refused"
+    );
+    (
+        StatusCode::BAD_REQUEST,
+        [(header::CONTENT_LANGUAGE, "en")],
+        axum::Json(rejection),
+    )
+        .into_response()
 }
 
 /// Session-bound refresh tokens of the grants the logout token names, by
@@ -780,5 +855,275 @@ mod tests {
         for known in ["access_denied", "server_error", "login_required"] {
             assert_eq!(sanitize_oauth_error(known), known);
         }
+    }
+}
+
+#[cfg(test)]
+mod account_deletion_tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use axum::response::Response;
+    use oidc_relying_party::algorithms::SigningAlgorithm;
+    use oidc_relying_party::discovery::DiscoveryHandle;
+    use oidc_relying_party::jwks::JwksCacheConfig;
+    use oidc_relying_party::test_support::{
+        account_purged_claims, ec_p384_key, ed25519_key, jwks, sign_security_event, FakeIdp,
+        FixtureKey,
+    };
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    use crate::db::{sql, DbPool};
+    use crate::oidc::client::{test_discovery, OidcClient};
+    use crate::oidc::discovery::{OidcReady, OidcSlot};
+    use crate::queries::orgs::{create_native_org, list_memberships};
+    use crate::queries::users::{find_by_iss_sub, upsert_from_oidc};
+    use crate::server::AppState;
+
+    const CLIENT_ID: &str = "stackpit-web";
+    const SECEVENT: &str = "application/secevent+jwt";
+
+    struct Fixture {
+        idp: FakeIdp,
+        key: FixtureKey,
+        pool: DbPool,
+        oidc: Arc<OidcClient>,
+        app: axum::Router,
+        _channels: crate::server::TestChannels,
+    }
+
+    impl Fixture {
+        /// Forseti with Hydra under `/hydra`, as the path-prefixed layout runs it.
+        async fn new(key: FixtureKey) -> Self {
+            let mut idp = FakeIdp::start(&[SigningAlgorithm::Rs256], &jwks(&[]), json!({})).await;
+            idp.serve_forseti(&jwks(std::slice::from_ref(&key))).await;
+            let issuer = format!("{}/hydra", idp.url());
+            let cache = stackpit_auth::JwksCache::new(
+                reqwest::Client::new(),
+                url::Url::parse(&idp.jwks_url()).unwrap(),
+                JwksCacheConfig::default(),
+            );
+            let oidc = Arc::new(OidcClient::for_test(
+                CLIENT_ID,
+                DiscoveryHandle::fixed(test_discovery(&issuer), cache),
+            ));
+            let pool = crate::db::open_test_pool().await;
+            let (mut state, channels) = AppState::for_test(pool.clone());
+            state.oidc = OidcSlot::ready(OidcReady {
+                client: oidc.clone(),
+            });
+            Self {
+                idp,
+                key,
+                pool,
+                oidc,
+                app: crate::html::routes().with_state(state),
+                _channels: channels,
+            }
+        }
+
+        fn issuer(&self) -> &str {
+            self.oidc.issuer()
+        }
+
+        fn claims(&self, sub: &str) -> Value {
+            account_purged_claims(&self.idp.url(), CLIENT_ID, self.issuer(), sub)
+        }
+
+        async fn send(&self, claims: &Value) -> Response {
+            let notice = sign_security_event(&self.key, claims);
+            post(&self.app, SECEVENT, notice).await
+        }
+    }
+
+    async fn post(app: &axum::Router, content_type: &str, body: impl Into<Body>) -> Response {
+        app.clone()
+            .oneshot(
+                Request::post("/web/auth/account-deletion")
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(body.into())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn body(response: Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    async fn assert_accepted(response: Response) {
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(body(response).await.is_empty());
+    }
+
+    async fn assert_rejected(response: Response, err: &str) {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let json: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert_eq!(json["err"], err);
+        assert!(json["description"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_notice_and_its_duplicate_answer_202_and_clear_the_user() {
+        for key in [ed25519_key(), ec_p384_key()] {
+            let f = Fixture::new(key).await;
+            upsert_from_oidc(&f.pool, f.issuer(), "alice", Some("a@x"), Some("Alice"))
+                .await
+                .unwrap();
+            let claims = f.claims("alice");
+            for _ in 0..2 {
+                assert_accepted(f.send(&claims).await).await;
+                let user = find_by_iss_sub(&f.pool, f.issuer(), "alice")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((user.email, user.name), (None, None));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_subject_answers_202() {
+        let f = Fixture::new(ed25519_key()).await;
+        assert_accepted(f.send(&f.claims("nobody")).await).await;
+        assert!(find_by_iss_sub(&f.pool, f.issuer(), "nobody")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn another_event_type_answers_202_and_touches_nothing() {
+        let f = Fixture::new(ed25519_key()).await;
+        upsert_from_oidc(&f.pool, f.issuer(), "alice", Some("a@x"), None)
+            .await
+            .unwrap();
+        let mut claims = f.claims("alice");
+        claims["events"] = json!({ "https://example.com/other": {} });
+        assert_accepted(f.send(&claims).await).await;
+        let user = find_by_iss_sub(&f.pool, f.issuer(), "alice")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(user.email.as_deref(), Some("a@x"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_notice_answers_400_with_the_code() {
+        let f = Fixture::new(ed25519_key()).await;
+        let mut wrong_audience = f.claims("alice");
+        wrong_audience["aud"] = json!("someone-else");
+        assert_rejected(f.send(&wrong_audience).await, "invalid_audience").await;
+
+        // The origin is Forseti's URL, not the OIDC issuer the user signs in against.
+        let mut wrong_issuer = f.claims("alice");
+        wrong_issuer["sub_id"]["iss"] = json!(f.idp.url());
+        assert_rejected(f.send(&wrong_issuer).await, "access_denied").await;
+
+        assert_rejected(post(&f.app, SECEVENT, vec![0xff]).await, "invalid_request").await;
+        let notice = sign_security_event(&f.key, &f.claims("alice"));
+        assert_rejected(
+            post(&f.app, "application/jwt", notice.clone()).await,
+            "invalid_request",
+        )
+        .await;
+        assert_accepted(post(&f.app, "Application/SecEvent+JWT; charset=utf-8", notice).await)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_oversized_body_is_refused() {
+        let f = Fixture::new(ed25519_key()).await;
+        let body = "x".repeat(super::ACCOUNT_DELETION_BODY_LIMIT + 1);
+        let response = post(&f.app, SECEVENT, body).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn unavailable_forseti_answers_503_until_it_is_back() {
+        let mut f = Fixture::new(ed25519_key()).await;
+        f.idp.fail_forseti(503).await;
+        let claims = f.claims("alice");
+        assert_eq!(
+            f.send(&claims).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        f.idp
+            .serve_forseti(&jwks(std::slice::from_ref(&f.key)))
+            .await;
+        f.oidc.deletion_notices().reset_cooldown();
+        assert_accepted(f.send(&claims).await).await;
+    }
+
+    #[tokio::test]
+    async fn a_purge_that_fails_part_way_answers_503_and_the_resend_completes_it() {
+        let f = Fixture::new(ed25519_key()).await;
+        let user = upsert_from_oidc(&f.pool, f.issuer(), "alice", Some("a@x"), Some("Alice"))
+            .await
+            .unwrap();
+        let co = upsert_from_oidc(&f.pool, f.issuer(), "bob", None, None)
+            .await
+            .unwrap();
+        let org = create_native_org(&f.pool, user.user_id, "acme", "Acme")
+            .await
+            .unwrap();
+        crate::queries::orgs::add_member(&f.pool, co.user_id, org, crate::orgs::Role::Owner)
+            .await
+            .unwrap();
+
+        let claims = f.claims("alice");
+        sqlx::query(sql!("ALTER TABLE invites RENAME TO invites_away"))
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let failed = f.send(&claims).await.status();
+        sqlx::query(sql!("ALTER TABLE invites_away RENAME TO invites"))
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(failed, StatusCode::SERVICE_UNAVAILABLE);
+        let email = |u: Option<crate::queries::users::UserRow>| u.unwrap().email;
+        let left = find_by_iss_sub(&f.pool, f.issuer(), "alice").await.unwrap();
+        assert_eq!(email(left).as_deref(), Some("a@x"));
+
+        assert_accepted(f.send(&claims).await).await;
+        let left = find_by_iss_sub(&f.pool, f.issuer(), "alice").await.unwrap();
+        assert_eq!(email(left), None);
+        assert!(list_memberships(&f.pool, user.user_id)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_client_it_answers_400_and_503_while_discovery_is_pending() {
+        let pool = crate::db::open_test_pool().await;
+        let (mut state, _channels) = AppState::for_test(pool);
+        let app = crate::html::routes().with_state(state.clone());
+        assert_eq!(
+            post(&app, SECEVENT, "x").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut config = crate::config::Config::default();
+        config.auth.oauth.issuer_url = Some("https://idp.example.com".into());
+        config.auth.oauth.client_id = Some(CLIENT_ID.into());
+        config.auth.oauth.client_secret = Some(secrecy::SecretString::from("s"));
+        config.auth.oauth.redirect_uri = Some("https://sp.example.com/web/auth/callback".into());
+        assert!(config.auth.oauth.is_enabled());
+        state.config = Arc::new(config);
+        let app = crate::html::routes().with_state(state);
+        assert_eq!(
+            post(&app, SECEVENT, "x").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

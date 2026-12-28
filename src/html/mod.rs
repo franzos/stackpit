@@ -1,5 +1,5 @@
 use askama::Template;
-use axum::extract::Path;
+use axum::extract::{DefaultBodyLimit, Path};
 use axum::http::header;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -470,6 +470,11 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/web/auth/backchannel-logout",
             post(auth::backchannel_logout),
+        )
+        .route(
+            "/web/auth/account-deletion",
+            post(auth::account_deletion)
+                .layer(DefaultBodyLimit::max(auth::ACCOUNT_DELETION_BODY_LIMIT)),
         )
         // -- superuser admin --
         .route("/web/admin/unassigned", get(admin::unassigned_view))

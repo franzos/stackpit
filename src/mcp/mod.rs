@@ -493,7 +493,14 @@ mod tests {
     }
 
     async fn post_mcp(rt: &Arc<McpRuntime>, bearer: Option<&str>) -> axum::response::Response {
-        let mut state = state().await;
+        post_mcp_to(state().await, rt, bearer).await
+    }
+
+    async fn post_mcp_to(
+        mut state: McpState,
+        rt: &Arc<McpRuntime>,
+        bearer: Option<&str>,
+    ) -> axum::response::Response {
         state.runtime = Some(rt.clone());
         let mut req = HttpRequest::builder()
             .method("POST")
@@ -584,6 +591,48 @@ mod tests {
 
         let resp = post_mcp(&rt, Some("not-a-token")).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_live_token_of_a_deleted_account_is_refused_and_provisions_nothing() {
+        let origins = || OriginPolicy::new(None, TEST_AUDIENCE, &[]);
+        for known in [true, false] {
+            let pool = crate::db::open_test_pool().await;
+            let state = state_with_pool(pool.clone()).await;
+            let live_runtime = || {
+                let spec = GateSpec {
+                    provisioner: Some(Arc::new(DbProvisioner::new(pool.clone()))),
+                    revocation: Some(
+                        crate::oidc::revocations::DbRevocationStore::new(pool.clone()).into_arc(),
+                    ),
+                    ..spec()
+                };
+                let slot = OidcSlot::ready(discovered_client());
+                Arc::new(McpRuntime::new(spec, origins(), slot).unwrap())
+            };
+            let token = signed_token();
+            if known {
+                let resp = post_mcp_to(state.clone(), &live_runtime(), Some(&token)).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert!(find_by_iss_sub(&pool, TEST_ISSUER, "alice")
+                    .await
+                    .unwrap()
+                    .is_some());
+            }
+
+            crate::oidc::account_deletion::purge_account(&pool, TEST_ISSUER, "alice", 3600)
+                .await
+                .unwrap();
+            // A new runtime: the gate caches "not revoked" for five seconds.
+            let resp = post_mcp_to(state.clone(), &live_runtime(), Some(&token)).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+            let user = find_by_iss_sub(&pool, TEST_ISSUER, "alice").await.unwrap();
+            assert_eq!(user.is_some(), known, "no new user row");
+            if let Some(user) = user {
+                assert_eq!((user.email, user.name), (None, None));
+            }
+        }
     }
 
     #[tokio::test]

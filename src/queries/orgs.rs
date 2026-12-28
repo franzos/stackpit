@@ -455,6 +455,28 @@ pub async fn revoke_invite(pool: &DbPool, invite_id: i64, org_id: i64) -> Result
     Ok(res.rows_affected())
 }
 
+/// Deletes the unaccepted invites `user_id` created, in every org.
+pub async fn delete_pending_invites_from(pool: &DbPool, user_id: i64) -> Result<u64> {
+    let res = sqlx::query(sql!(
+        "DELETE FROM invites WHERE created_by = ?1 AND accepted_at IS NULL"
+    ))
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn clear_accepted_invite_emails(pool: &DbPool, user_id: i64) -> Result<()> {
+    // An unaccepted invite without an email works for whoever holds the link.
+    sqlx::query(sql!(
+        "UPDATE invites SET email = NULL WHERE accepted_by = ?1 AND accepted_at IS NOT NULL"
+    ))
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn member_role(pool: &DbPool, user_id: i64, org_id: i64) -> Result<Option<Role>> {
     let row = sqlx::query(sql!(
         "SELECT role FROM organization_members WHERE user_id = ?1 AND org_id = ?2"

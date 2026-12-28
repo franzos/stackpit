@@ -12,6 +12,7 @@ const LOGIN_RATE_LIMIT: u32 = 10;
 const AUTH_LOGIN_RATE_LIMIT: u32 = 10;
 const AUTH_CALLBACK_RATE_LIMIT: u32 = 20;
 const AUTH_BCL_RATE_LIMIT: u32 = 60;
+const AUTH_DELETION_RATE_LIMIT: u32 = 60;
 const LOGOUT_RATE_LIMIT: u32 = 20;
 const ADMIN_RATE_WINDOW_SECS: u64 = 60;
 // The limiter caps requests per IP but not the number of distinct IPs, so an
@@ -69,6 +70,7 @@ fn route_bucket(path: &str, method: &axum::http::Method) -> Option<(&'static str
         "/web/auth/login" => Some(("auth-login", AUTH_LOGIN_RATE_LIMIT)),
         "/web/auth/callback" => Some(("auth-callback", AUTH_CALLBACK_RATE_LIMIT)),
         "/web/auth/backchannel-logout" => Some(("auth-bcl", AUTH_BCL_RATE_LIMIT)),
+        "/web/auth/account-deletion" => Some(("auth-deletion", AUTH_DELETION_RATE_LIMIT)),
         "/web/logout" => Some(("logout", LOGOUT_RATE_LIMIT)),
         _ => None,
     }
@@ -205,6 +207,10 @@ mod tests {
             Some(("auth-bcl", AUTH_BCL_RATE_LIMIT))
         );
         assert_eq!(
+            route_bucket("/web/auth/account-deletion", &Method::POST),
+            Some(("auth-deletion", AUTH_DELETION_RATE_LIMIT))
+        );
+        assert_eq!(
             route_bucket("/web/logout", &Method::POST),
             Some(("logout", LOGOUT_RATE_LIMIT))
         );
@@ -222,6 +228,11 @@ mod tests {
                 Method::POST,
                 "/web/auth/backchannel-logout",
                 AUTH_BCL_RATE_LIMIT,
+            ),
+            (
+                Method::POST,
+                "/web/auth/account-deletion",
+                AUTH_DELETION_RATE_LIMIT,
             ),
             (Method::POST, "/web/logout", LOGOUT_RATE_LIMIT),
         ] {

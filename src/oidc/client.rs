@@ -14,6 +14,7 @@ use oidc_relying_party::discovery::{
 use oidc_relying_party::id_token::{verify_id_token, IdTokenPolicy};
 use oidc_relying_party::jwks::{JwksCache, JwksCacheConfig};
 use oidc_relying_party::revocation;
+use oidc_relying_party::security_event::{SecurityEventConfig, SecurityEventReceiver};
 use oidc_relying_party::token::{exchange_code, exchange_refresh_token, RefreshOutcome};
 use secrecy::{ExposeSecret, SecretString};
 use tokio_util::sync::CancellationToken;
@@ -39,6 +40,8 @@ struct Inner {
     id_token_policy: IdTokenPolicy,
     /// Hydra's non-standard `audience` and Forseti's `organization_id`, when configured.
     extra_params: Vec<(String, String)>,
+    /// Verifies the account-deletion notices of the Forseti behind the issuer.
+    deletion_notices: SecurityEventReceiver,
 }
 
 /// Auth start: auth URL + session secrets (state/nonce/PKCE).
@@ -192,6 +195,8 @@ impl OidcClient {
             extra_params.push(("organization_id".to_string(), org.to_string()));
         }
 
+        let deletion_notices = deletion_notice_receiver(http.clone(), issuer, client_id)?;
+
         Ok(Self {
             inner: Arc::new(Inner {
                 discovery: handle,
@@ -207,6 +212,7 @@ impl OidcClient {
                     max_age: None,
                 },
                 extra_params,
+                deletion_notices,
             }),
         })
     }
@@ -217,6 +223,10 @@ impl OidcClient {
 
     pub fn client_id(&self) -> &str {
         &self.inner.id_token_policy.client_id
+    }
+
+    pub fn deletion_notices(&self) -> &SecurityEventReceiver {
+        &self.inner.deletion_notices
     }
 
     /// The current validated provider metadata. Take one snapshot per operation.
@@ -503,6 +513,21 @@ impl OidcClient {
     }
 }
 
+/// Forseti's URL is the origin of `issuer`, which has a path when a proxy puts Hydra under one.
+fn deletion_notice_receiver(
+    http: reqwest::Client,
+    issuer: &str,
+    client_id: &str,
+) -> Result<SecurityEventReceiver> {
+    let forseti_url = Url::parse(issuer)
+        .with_context(|| format!("invalid issuer_url '{issuer}'"))?
+        .origin()
+        .ascii_serialization();
+    let mut config = SecurityEventConfig::new(forseti_url, client_id, issuer);
+    config.allow_insecure_http = issuer.starts_with("http://");
+    SecurityEventReceiver::new(http, config).context("building the deletion notice receiver")
+}
+
 /// JWKS cache tuning: the configured TTL, the crate's defaults otherwise.
 pub fn jwks_cache_config(ttl_secs: u64) -> JwksCacheConfig {
     let mut config = JwksCacheConfig::default();
@@ -684,11 +709,14 @@ impl OidcClient {
     #[cfg(test)]
     pub(crate) fn for_test(client_id: &str, discovery: DiscoveryHandle) -> Self {
         let issuer = discovery.issuer().to_string();
+        let http = reqwest::Client::new();
         Self {
             inner: Arc::new(Inner {
                 discovery,
                 client_secret: SecretString::from("test-secret".to_string()),
-                http: reqwest::Client::new(),
+                deletion_notices: deletion_notice_receiver(http.clone(), &issuer, client_id)
+                    .expect("stub issuer valid"),
+                http,
                 redirect_uri: Url::parse(&format!("{issuer}/callback")).expect("stub URL valid"),
                 scopes: login_scopes(&[]),
                 id_token_policy: IdTokenPolicy {

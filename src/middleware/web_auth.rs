@@ -31,7 +31,7 @@ const REFRESH_MARGIN_SECS: i64 = 60;
 /// `last_used_at` is written at most this often per grant.
 const TOUCH_MIN_INTERVAL_SECS: i64 = 60;
 
-/// Public paths (includes OAuth callback + backchannel + ops health).
+/// Public paths (includes OAuth callback + IdP pushes + ops health).
 fn is_public_path(path: &str) -> bool {
     path == "/web/login"
         || path == "/health"
@@ -42,6 +42,7 @@ fn is_public_path(path: &str) -> bool {
         || path == "/web/auth/login"
         || path == "/web/auth/callback"
         || path == "/web/auth/backchannel-logout"
+        || path == "/web/auth/account-deletion"
 }
 
 /// URI authority if present (HTTP/2, absolute-form), else every `Host` value; unparseable ones become `""`.
@@ -1095,6 +1096,7 @@ mod tests {
             "/web/auth/login",
             "/web/auth/callback",
             "/web/auth/backchannel-logout",
+            "/web/auth/account-deletion",
             "/web/lang/de",
         ] {
             assert!(is_public_path(p), "{p} must be public");

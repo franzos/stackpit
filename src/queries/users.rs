@@ -178,6 +178,16 @@ pub async fn clear_email(pool: &DbPool, user_id: i64) -> Result<bool> {
     Ok(res.rows_affected() == 1)
 }
 
+pub async fn clear_profile(pool: &DbPool, user_id: i64) -> Result<()> {
+    sqlx::query(sql!(
+        "UPDATE users SET email = NULL, name = NULL WHERE user_id = ?1"
+    ))
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

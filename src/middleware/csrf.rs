@@ -56,7 +56,8 @@ fn path_in_csrf_scope(path: &str, has_session_cookie: bool) -> bool {
     let is_login = path == "/web/login";
     let is_oauth_endpoint = path == "/web/auth/login"
         || path == "/web/auth/callback"
-        || path == "/web/auth/backchannel-logout";
+        || path == "/web/auth/backchannel-logout"
+        || path == "/web/auth/account-deletion";
     let is_cookie_api = path.starts_with("/api/") && has_session_cookie;
     (is_web && !is_login && !is_oauth_endpoint) || is_cookie_api
 }
@@ -162,6 +163,9 @@ mod tests {
             !path_in_csrf_scope("/web/login", true),
             "login is pre-session and must stay exempt"
         );
+        for path in ["/web/auth/backchannel-logout", "/web/auth/account-deletion"] {
+            assert!(!path_in_csrf_scope(path, true), "{path} is a signed push");
+        }
     }
 
     #[test]

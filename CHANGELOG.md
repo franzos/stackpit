@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.30] - 2026-12-28
+
+### Upgrade notes
+- Needs Forseti 0.2.52 or later for account-deletion notices
+- Set the Forseti client's deletion URL to `/web/auth/account-deletion`
+
+### Added
+- An account deleted at Forseti loses its sessions, tokens, memberships, email and name
+- An org whose only owner is gone is logged
+- HTTPS to the IdP trusts the system CA store
+
 ## [0.4.29] - 2026-12-25
 
 ### Upgrade notes
